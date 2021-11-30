@@ -606,6 +606,13 @@
 	status = "okay";
 };
 
+&pmi8998_fg {
+	power-supplies = <&pmi8998_charger>;
+	monitored-battery = <&battery>;
+
+	status = "okay";
+};
+
 &pmi8998_haptics {
 	qcom,lra-period-us = <4345>;
 	qcom,vmax-microvolt = <1392000>;
