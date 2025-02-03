@@ -26314,6 +26314,12 @@ L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	drivers/media/i2c/imx471.c
 
+SONY IMX519 SENSOR DRIVER
+M:	David Heidelberg <david@ixit.cz>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/i2c/sony,imx519.yaml
+
 SONY IMX576 SENSOR DRIVER
 M:	Himanshu Bhavani <himanshu.bhavani@siliconsignals.io>
 M:	Hardevsinh Palaniya <hardevsinh.palaniya@siliconsignals.io>
