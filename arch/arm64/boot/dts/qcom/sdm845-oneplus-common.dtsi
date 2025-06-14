@@ -999,6 +999,12 @@
 	};
 };
 
+&q6voicedai {
+	dai@1 {
+		reg = <VOICEMMODE1>;
+	};
+};
+
 &qupv3_id_1 {
 	status = "okay";
 };
