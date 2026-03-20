@@ -692,6 +692,8 @@
 			"MultiMedia2 Capture", "MM_UL2",
 			"MultiMedia4 Capture", "MM_UL4",
 			"MultiMedia6 Capture", "MM_UL6";
+			"SpkrLeft IN", "SPK1 OUT",
+			"SpkrRight IN", "SPK2 OUT";
 
 	mm1-dai-link {
 		link-name = "MultiMedia1";
@@ -768,7 +770,7 @@
 	slim-dai-link {
 		link-name = "SLIM WCD Playback 1";
 		codec {
-			sound-dai = <&wcd9340 0>; /* AIF1_PB */
+			sound-dai = <&left_spkr>, <&right_spkr>, <&swm 0>, <&wcd9340 0>; /* AIF1_PB */
 		};
 
 		cpu {
@@ -830,6 +832,26 @@
 		cpu {
 			sound-dai = <&q6voicedai VOICEMMODE1>;
 		};
+	};
+};
+
+&swm {
+	left_spkr: speaker@0,3 {
+		compatible = "sdw10217211000";
+		reg = <0 3>;
+		powerdown-gpios = <&wcdgpio 1 GPIO_ACTIVE_LOW>;
+		#thermal-sensor-cells = <0>;
+		sound-name-prefix = "SpkrLeft";
+		#sound-dai-cells = <0>;
+	};
+
+	right_spkr: speaker@0,4 {
+		compatible = "sdw10217211000";
+		powerdown-gpios = <&wcdgpio 2 GPIO_ACTIVE_LOW>;
+		reg = <0 4>;
+		#thermal-sensor-cells = <0>;
+		sound-name-prefix = "SpkrRight";
+		#sound-dai-cells = <0>;
 	};
 };
 
@@ -986,7 +1008,9 @@
 &wcd9340 {
 	pinctrl-0 = <&wcd_intr_default>;
 	pinctrl-names = "default";
+
 	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
+
 	vdd-buck-supply = <&vreg_s4a_1p8>;
 	vdd-buck-sido-supply = <&vreg_s4a_1p8>;
 	vdd-tx-supply = <&vreg_s4a_1p8>;
