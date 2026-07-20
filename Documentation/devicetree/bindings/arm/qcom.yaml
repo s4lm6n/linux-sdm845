@@ -1025,6 +1025,15 @@ properties:
           - const: google,bonito
           - const: qcom,sdm670
 
+      - description: Xiaomi Mi 8 family
+        items:
+          - enum:
+              - xiaomi,mi8
+              - xiaomi,mi8-pro
+              - xiaomi,mi8-explorer
+          - const: xiaomi,mi8-family
+          - const: qcom,sdm845
+
       - description: Xiaomi Poco F1
         items:
           - enum:
