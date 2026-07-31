@@ -1,0 +1,8 @@
+{
+  "author": "Kaustabh Chakraborty <kauschluss@disroot.org>",
+  "sha": "546f290bdac7280eb1067f8ddd974678eb970d47",
+  "subject": "Input: rmi4 - handle zero electrode count on F55",
+  "issues-found": 3,
+  "issue-severity-score": "low",
+  "issue-severity-explanation": "The new early return changes no electrode configuration, since drv_data keeps the same zero values and F54 already falls back to its own query, so the patch mainly adds an unexplained commit message claim and an extra driver core probe failure message; the one memory safety concern noted nearby predates this commit."
+}

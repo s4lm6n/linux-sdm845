@@ -1,0 +1,140 @@
+commit 546f290bdac7280eb1067f8ddd974678eb970d47
+Author: Kaustabh Chakraborty <kauschluss@disroot.org>
+
+Input: rmi4 - handle zero electrode count on F55
+
+rmi_f55_detect() now returns -EINVAL when the F55 query reports zero
+receive or zero transmit electrodes, so the F55 function driver stops
+binding on such a device.
+
+> diff --git a/drivers/input/rmi4/rmi_f55.c b/drivers/input/rmi4/rmi_f55.c
+> index 488adaca4dd00..538af5b358ae1 100644
+> --- a/drivers/input/rmi4/rmi_f55.c
+> +++ b/drivers/input/rmi4/rmi_f55.c
+> @@ -53,6 +53,12 @@ static int rmi_f55_detect(struct rmi_function *fn)
+>  	f55->num_rx_electrodes = f55->qry[F55_NUM_RX_OFFSET];
+>  	f55->num_tx_electrodes = f55->qry[F55_NUM_TX_OFFSET];
+>
+> +	if (!f55->num_rx_electrodes || !f55->num_tx_electrodes) {
+> +		dev_err(&fn->dev, "%s: F55 query returned no electrodes, giving up\n",
+> +			__func__);
+> +		return -EINVAL;
+> +	}
+> +
+
+The commit message says this "avoids issuing zero-length I2C reads".  Could
+that be spelled out?
+
+The only reads sized from the electrode counts sit inside the sensor
+assignment block, which is skipped entirely when the capability bit is
+clear:
+
+drivers/input/rmi4/rmi_f55.c:rmi_f55_detect() {
+	if (f55->qry[F55_PHYS_CHAR_OFFSET] & F55_CAP_SENSOR_ASSIGN) {
+		...
+		error = rmi_read_block(fn->rmi_dev,
+				       fn->fd.control_base_addr + 1,
+				       buf, f55->num_rx_electrodes);
+		if (!error) {
+		...
+}
+
+Both of those reads already check the return value before touching buf, so
+a rejected zero-length transfer is discarded rather than acted on.
+
+On the smbus transport a zero length puts nothing on the wire at all:
+
+drivers/input/rmi4/rmi_smbus.c:rmi_smb_read_block() {
+	int cur_len = (int)len;
+	...
+	while (cur_len > 0) {
+		...
+	}
+
+	retval = 0;
+	...
+}
+
+Which failure is being fixed here?
+
+The other question is where the new -EINVAL lands.  It is returned through
+rmi_f55_probe() to rmi_function_probe(), so the F55 function device simply
+does not bind; rmi_register_function() still succeeds because device_add()
+ignores the probe result, and the remaining functions are unaffected.
+
+That leaves drv_data->num_rx_electrodes and drv_data->num_tx_electrodes at
+zero, which is the same value the old code stored for a zero-electrode
+device, and rmi_f54_get_report_size() already falls back on the F54 query
+for zero:
+
+drivers/input/rmi4/rmi_f54.c:rmi_f54_get_report_size() {
+	u8 rx = drv_data->num_rx_electrodes ? : f54->num_rx_electrodes;
+	u8 tx = drv_data->num_tx_electrodes ? : f54->num_tx_electrodes;
+	...
+}
+
+So the resulting electrode configuration looks the same as before, with the
+new dev_err() added on top, plus a second message from the driver core,
+which logs everything other than -ENODEV and -ENXIO:
+
+drivers/base/dd.c:call_driver_probe() {
+	default:
+		/* driver matched but the probe failed */
+		dev_err(dev, "probe with driver %s failed with error %d\n",
+			drv->name, ret);
+	...
+}
+
+Would skipping only the sensor assignment block cover the intent?  If not
+binding is really wanted, would -ENODEV suit better here, so the driver core
+stays quiet about it?
+
+>  	f55->cfg_num_rx_electrodes = f55->num_rx_electrodes;
+>  	f55->cfg_num_tx_electrodes = f55->num_rx_electrodes;
+
+This one predates the patch, but it is two lines below the new check and in
+the same area being made careful about electrode counts: the transmit
+fields are filled in from the receive count, both here and just after:
+
+drivers/input/rmi4/rmi_f55.c:rmi_f55_detect() {
+	f55->cfg_num_tx_electrodes = f55->num_rx_electrodes;
+
+	drv_data->num_rx_electrodes = f55->cfg_num_rx_electrodes;
+	drv_data->num_tx_electrodes = f55->cfg_num_rx_electrodes;
+	...
+}
+
+When F55_CAP_SENSOR_ASSIGN is clear, nothing later corrects those two
+values, so drv_data->num_tx_electrodes keeps the receive count, and
+rmi_f54_get_report_size() computes:
+
+	size = sizeof(u16) * rx * tx;
+
+while rmi_f54_probe() sized the buffer from the F54 query instead:
+
+drivers/input/rmi4/rmi_f54.c:rmi_f54_probe() {
+	rx = f54->num_rx_electrodes;
+	tx = f54->num_tx_electrodes;
+	f54->report_data = devm_kzalloc(&fn->dev,
+					array3_size(tx, rx, sizeof(u16)),
+					GFP_KERNEL);
+	...
+}
+
+On a panel with more receive than transmit electrodes, can rmi_f54_work()
+then write past f54->report_data?
+
+drivers/input/rmi4/rmi_f54.c:rmi_f54_work() {
+	report_size = rmi_f54_get_report_size(f54);
+	...
+	for (i = 0; i < report_size; i += F54_REPORT_DATA_SIZE) {
+		int size = min(F54_REPORT_DATA_SIZE, report_size - i);
+		...
+		error = rmi_read_block(fn->rmi_dev, fn->fd.data_base_addr +
+				       F54_REPORT_DATA_OFFSET,
+				       f54->report_data + i, size);
+	...
+}
+
+Would fixing that assignment fit in this series?
+
