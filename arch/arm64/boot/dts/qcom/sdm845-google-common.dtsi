@@ -454,6 +454,12 @@
 	status = "okay";
 };
 
+&pmi8998_haptics {
+	qcom,wave-play-rate-us = <6667>;
+
+	status = "okay";
+};
+
 &qupv3_id_0 {
 	status = "okay";
 };
