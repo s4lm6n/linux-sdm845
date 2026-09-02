@@ -35,6 +35,7 @@ properties:
       - const: wdog-bark
       - const: usbin-icl-change
       - const: chg-state-change
+      - const: dcin-plugin
 
   io-channels:
     items:
