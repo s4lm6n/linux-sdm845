@@ -381,11 +381,37 @@ static int sw49410_ts_spi_resume(struct device *dev)
 	return error;
 }
 
+/*
+ * Vendor releases the touch reset together with the DDIC reset, before the
+ * panel init sequence, and starts touch sensing (U3 driving) only once the
+ * display is on. Mirror that with the two follower hooks.
+ */
 static int sw49410_panel_prepared(struct drm_panel_follower *follower)
 {
 	struct sw49410_ts_spi *ts = container_of(follower, struct sw49410_ts_spi, panel_follower);
+	int error;
 
-	return sw49410_ts_spi_resume(&ts->spi->dev);
+	error = sw49410_ts_spi_reset(ts);
+	if (error)
+		dev_err(&ts->spi->dev, "reset failed %d\n", error);
+
+	return error;
+}
+
+static int sw49410_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct sw49410_ts_spi *ts = container_of(follower, struct sw49410_ts_spi, panel_follower);
+	int error;
+
+	error = sw49410_ts_spi_init(ts);
+	if (error) {
+		dev_err(&ts->spi->dev, "init failed %d\n", error);
+		return error;
+	}
+
+	sw49410_ts_spi_enable_irq(ts);
+
+	return 0;
 }
 
 static int sw49410_panel_unpreparing(struct drm_panel_follower *follower)
@@ -397,6 +423,7 @@ static int sw49410_panel_unpreparing(struct drm_panel_follower *follower)
 
 static const struct drm_panel_follower_funcs sw49410_ts_spi_panel_follower_funcs = {
 	.panel_prepared = sw49410_panel_prepared,
+	.panel_enabled = sw49410_panel_enabled,
 	.panel_unpreparing = sw49410_panel_unpreparing,
 };
 
