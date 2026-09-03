@@ -17,9 +17,12 @@
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
 
+enum { SW49410_VDDIO, SW49410_VSP, SW49410_VSN };
+
 static const struct regulator_bulk_data sw49410_supplies[] = {
-	{ .supply = "vsp"},
-	{ .supply = "vsn"},
+	[SW49410_VDDIO] = { .supply = "vddio" },
+	[SW49410_VSP] = { .supply = "vsp" },
+	[SW49410_VSN] = { .supply = "vsn" },
 };
 
 struct sw49410_panel {
@@ -30,6 +33,7 @@ struct sw49410_panel {
 	struct regulator_bulk_data *supplies;
 
 	struct gpio_desc *reset_gpio;
+	bool powered;
 };
 
 static inline
@@ -38,14 +42,15 @@ struct sw49410_panel *to_sw49410_panel(struct drm_panel *panel)
 	return container_of(panel, struct sw49410_panel, panel);
 }
 
+/* Vendor reset sequence: <1 10>, <0 10>, <1 10> */
 static void sw49410_panel_reset(struct sw49410_panel *ctx)
 {
 	gpiod_set_value(ctx->reset_gpio, 0);
-	usleep_range(9000, 10000);
+	usleep_range(10000, 11000);
 	gpiod_set_value(ctx->reset_gpio, 1);
-	usleep_range(1000, 2000);
+	usleep_range(10000, 11000);
 	gpiod_set_value(ctx->reset_gpio, 0);
-	usleep_range(9000, 10000);
+	usleep_range(10000, 11000);
 }
 
 static int sw49410_panel_program(struct sw49410_panel *ctx)
@@ -362,18 +367,64 @@ static int sw49410_panel_disable(struct drm_panel *panel)
 	return dsi_ctx.accum_err;
 }
 
+/*
+ * Vendor power-off order: reset low, 5 ms, VSN (IBB) off, 2 ms LAB power-down
+ * delay, VSP (LAB) off, 5 ms, VDDIO off.
+ */
+static void sw49410_panel_power_off(struct sw49410_panel *ctx)
+{
+	gpiod_set_value(ctx->reset_gpio, 1);
+	usleep_range(5000, 6000);
+	regulator_disable(ctx->supplies[SW49410_VSN].consumer);
+	usleep_range(2000, 3000);
+	regulator_disable(ctx->supplies[SW49410_VSP].consumer);
+	usleep_range(5000, 6000);
+	regulator_disable(ctx->supplies[SW49410_VDDIO].consumer);
+	ctx->powered = false;
+}
+
+/*
+ * Vendor power-on order: VDDIO, 6 ms, VSP then VSN (LAB leads IBB by the
+ * 1 ms hardware power-up delay), 20 ms, reset sequence.
+ */
+static int sw49410_panel_power_on(struct sw49410_panel *ctx)
+{
+	int ret;
+
+	ret = regulator_enable(ctx->supplies[SW49410_VDDIO].consumer);
+	if (ret)
+		return ret;
+	usleep_range(6000, 7000);
+
+	ret = regulator_enable(ctx->supplies[SW49410_VSP].consumer);
+	if (ret)
+		goto err_vddio;
+	ret = regulator_enable(ctx->supplies[SW49410_VSN].consumer);
+	if (ret)
+		goto err_vsp;
+	msleep(20);
+
+	sw49410_panel_reset(ctx);
+	ctx->powered = true;
+	return 0;
+
+err_vsp:
+	regulator_disable(ctx->supplies[SW49410_VSP].consumer);
+err_vddio:
+	regulator_disable(ctx->supplies[SW49410_VDDIO].consumer);
+	return ret;
+}
+
 static int sw49410_panel_prepare(struct drm_panel *panel)
 {
 	struct sw49410_panel *ctx = to_sw49410_panel(panel);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(sw49410_supplies), ctx->supplies);
-	if (ret < 0)
-		return ret;
-
-	usleep_range(5000, 6000);
-
-	sw49410_panel_reset(ctx);
+	if (!ctx->powered) {
+		ret = sw49410_panel_power_on(ctx);
+		if (ret)
+			return ret;
+	}
 
 	ret = sw49410_panel_program(ctx);
 	if (ret)
@@ -382,8 +433,7 @@ static int sw49410_panel_prepare(struct drm_panel *panel)
 	return 0;
 
 poweroff:
-	gpiod_set_value(ctx->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(sw49410_supplies), ctx->supplies);
+	sw49410_panel_power_off(ctx);
 	return ret;
 }
 
@@ -391,17 +441,10 @@ static int sw49410_panel_unprepare(struct drm_panel *panel)
 {
 	struct sw49410_panel *ctx = to_sw49410_panel(panel);
 
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	/* Display off + sleep in (+128 ms) were already sent by .disable */
+	sw49410_panel_power_off(ctx);
 
-	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 100);
-
-	gpiod_set_value(ctx->reset_gpio, 1);
-
-	regulator_bulk_disable(ARRAY_SIZE(sw49410_supplies), ctx->supplies);
-
-	return dsi_ctx.accum_err;
+	return 0;
 }
 
 static const struct drm_display_mode sw49410_panel_mode = {
