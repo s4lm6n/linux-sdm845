@@ -166,8 +166,7 @@ static int sw49410_ts_spi_init(struct sw49410_ts_spi *ts)
 		{REG_TC_DEVICE_CTL,	1},
 		{REG_TC_INTERRUPT_CTL,  1},
 		{REG_TC_DRIVE_CTL,	TC_DRIVE_CTL_START |
-					TC_DRIVE_CTL_DISP_U3 |
-					TC_DRIVE_CTL_MODE_6LHB}
+					TC_DRIVE_CTL_DISP_U3}
 	};
 
 	for (int i = 0; i < 8; i++) {
