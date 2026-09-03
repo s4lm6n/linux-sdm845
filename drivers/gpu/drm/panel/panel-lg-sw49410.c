@@ -66,6 +66,9 @@ static int sw49410_panel_program(struct sw49410_panel *ctx)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	struct drm_dsc_picture_parameter_set pps;
 
+	/* Vendor sends the init sequence in LP mode, the PPS and off in HS */
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
 	mipi_dsi_dcs_set_page_address_multi(&dsi_ctx, 0x0000, 0x0c2f);
 	mipi_dsi_dcs_set_display_brightness_multi(&dsi_ctx, 0x00ff);
