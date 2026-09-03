@@ -42,6 +42,14 @@ struct sw49410_panel *to_sw49410_panel(struct drm_panel *panel)
 	return container_of(panel, struct sw49410_panel, panel);
 }
 
+/*
+ * Vendor keeps VSP/VSN up and the DDIC out of reset while the screen is off
+ * (LAB/IBB touch-to-wake mode); it only power-cycles the LCD at reboot.
+ */
+static bool keep_power;
+module_param(keep_power, bool, 0644);
+MODULE_PARM_DESC(keep_power, "Keep panel supplies and reset released while off");
+
 /* Vendor reset sequence: <1 10>, <0 10>, <1 10> */
 static void sw49410_panel_reset(struct sw49410_panel *ctx)
 {
@@ -442,7 +450,8 @@ static int sw49410_panel_unprepare(struct drm_panel *panel)
 	struct sw49410_panel *ctx = to_sw49410_panel(panel);
 
 	/* Display off + sleep in (+128 ms) were already sent by .disable */
-	sw49410_panel_power_off(ctx);
+	if (!keep_power)
+		sw49410_panel_power_off(ctx);
 
 	return 0;
 }
