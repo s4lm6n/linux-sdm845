@@ -542,7 +542,8 @@ static int sw49410_panel_probe(struct mipi_dsi_device *dsi)
 
 	WARN_ON(1440 % ctx->dsc.slice_width);
 	ctx->dsc.slice_count = 1440 / ctx->dsc.slice_width;
-	ctx->dsc.bits_per_component = 8;
+	/* Vendor: qcom,mdss-dsc-bit-per-component = <10> */
+	ctx->dsc.bits_per_component = 10;
 	ctx->dsc.bits_per_pixel = 8 << 4; /* 4 fractional bits */
 	ctx->dsc.block_pred_enable = true;
 
