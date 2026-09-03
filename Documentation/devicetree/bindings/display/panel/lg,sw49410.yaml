@@ -34,6 +34,9 @@ properties:
   reset-gpios:
     description: Reset pin reference
 
+  vddio-supply:
+    description: 1.8V I/O supply
+
   vsp-supply:
     description: Positive voltage supply
 
