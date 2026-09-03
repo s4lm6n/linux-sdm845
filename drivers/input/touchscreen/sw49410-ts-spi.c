@@ -493,7 +493,6 @@ static void sw49410_ts_spi_remove(struct spi_device *spi)
 	if (ts->input)
 		input_unregister_device(ts->input);
 	sw49410_ts_spi_disable_irq(ts);
-	free_irq(ts->irq, (void *)ts);
 }
 
 #ifdef CONFIG_OF
