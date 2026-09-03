@@ -129,6 +129,7 @@
 	regulator-over-current-protection;
 	regulator-pull-down;
 	regulator-soft-start;
+	qcom,soft-start-us = <800>;
 };
 
 &mss_pil {
