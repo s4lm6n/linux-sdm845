@@ -34,6 +34,7 @@ struct sw49410_panel {
 
 	struct gpio_desc *reset_gpio;
 	bool powered;
+	bool reset_pending;
 };
 
 static inline
@@ -396,7 +397,8 @@ static void sw49410_panel_power_off(struct sw49410_panel *ctx)
 
 /*
  * Vendor power-on order: VDDIO, 6 ms, VSP then VSN (LAB leads IBB by the
- * 1 ms hardware power-up delay), 20 ms, reset sequence.
+ * 1 ms hardware power-up delay), 20 ms, then the DSI lanes go to LP11 with
+ * reset still asserted, and only then the reset sequence and init.
  */
 static int sw49410_panel_power_on(struct sw49410_panel *ctx)
 {
@@ -415,8 +417,8 @@ static int sw49410_panel_power_on(struct sw49410_panel *ctx)
 		goto err_vsp;
 	msleep(20);
 
-	sw49410_panel_reset(ctx);
 	ctx->powered = true;
+	ctx->reset_pending = true;
 	return 0;
 
 err_vsp:
@@ -437,15 +439,19 @@ static int sw49410_panel_prepare(struct drm_panel *panel)
 			return ret;
 	}
 
-	ret = sw49410_panel_program(ctx);
-	if (ret)
-		goto poweroff;
-
 	return 0;
+}
 
-poweroff:
-	sw49410_panel_power_off(ctx);
-	return ret;
+static int sw49410_panel_enable(struct drm_panel *panel)
+{
+	struct sw49410_panel *ctx = to_sw49410_panel(panel);
+
+	if (ctx->reset_pending) {
+		sw49410_panel_reset(ctx);
+		ctx->reset_pending = false;
+	}
+
+	return sw49410_panel_program(ctx);
 }
 
 static int sw49410_panel_unprepare(struct drm_panel *panel)
@@ -481,6 +487,7 @@ static int sw49410_panel_get_modes(struct drm_panel *panel, struct drm_connector
 
 static const struct drm_panel_funcs sw49410_panel_funcs = {
 	.disable = sw49410_panel_disable,
+	.enable = sw49410_panel_enable,
 	.prepare = sw49410_panel_prepare,
 	.unprepare = sw49410_panel_unprepare,
 	.get_modes = sw49410_panel_get_modes,
@@ -515,7 +522,8 @@ static int sw49410_panel_probe(struct mipi_dsi_device *dsi)
 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO_BURST |
 			  MIPI_DSI_CLOCK_NON_CONTINUOUS;
 
-	ctx->panel.prepare_prev_first = true;
+	/* Supplies must be up before the host drives the lanes to LP11 */
+	ctx->panel.prepare_prev_first = false;
 
 	ret = drm_panel_of_backlight(&ctx->panel);
 	if (ret)
