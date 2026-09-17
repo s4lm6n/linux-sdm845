@@ -28,6 +28,23 @@
 
 #include <video/mipi_display.h>
 
+/*
+ * Register pages, selected through PAGE_SEL (FFh). CMD1 holds the standard
+ * DCS commands, the CMD2 pages the manufacturer command set.
+ */
+#define NT36672A_PAGE_CMD1		0x10
+#define NT36672A_PAGE_CMD2_P0		0x20	/* power, DDB, MTP, positive gamma */
+#define NT36672A_PAGE_CMD2_P1		0x21	/* negative gamma */
+#define NT36672A_PAGE_CMD2_P2		0x22	/* image enhancement */
+#define NT36672A_PAGE_CMD2_P3		0x23	/* CABC */
+#define NT36672A_PAGE_CMD2_P4		0x24	/* LTPS control 1: CGOUT pins, GCK/MUX/STV */
+#define NT36672A_PAGE_CMD2_P5		0x25	/* LTPS control 2: RTN, power on/off, gate EQ */
+#define NT36672A_PAGE_CMD2_TP1		0x26	/* touch control 1 */
+#define NT36672A_PAGE_CMD2_TP2		0x27	/* touch control 2 */
+
+#define NT36672A_PAGE_SEL		0xff
+#define NT36672A_RELOAD_CMD2		0xfb	/* 1: keep page contents over sleep out */
+
 static const char * const nt36672a_regulator_names[] = {
 	"vddio",
 	"vddpos",
@@ -164,12 +181,23 @@ static const struct drm_panel_funcs panel_funcs = {
 	.get_modes = nt36672a_panel_get_modes,
 };
 
+/*
+ * Select a register page and mark it as not to be reloaded from MTP on exit
+ * sleep mode, otherwise the IC restores the page defaults and the values
+ * written here are lost.
+ */
+static void nt36672a_set_page(struct mipi_dsi_multi_context *dsi_ctx, u8 page)
+{
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, NT36672A_PAGE_SEL, page);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, NT36672A_RELOAD_CMD2, 0x01);
+}
+
 static void tianma_fhd_video_send_init_cmds(struct mipi_dsi_multi_context *dsi_ctx)
 {
 	u8 reg;
 
 	/* skin enhancement mode */
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x22);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, NT36672A_PAGE_SEL, NT36672A_PAGE_CMD2_P2);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x00, 0x40);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x01, 0xc0);
 	for (reg = 0x02; reg <= 0x10; reg++)
@@ -265,9 +293,8 @@ static void tianma_fhd_video_send_init_cmds(struct mipi_dsi_multi_context *dsi_c
 		mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, reg, 0x80);
 	for (reg = 0xe5; reg <= 0xf6; reg++)
 		mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, reg, 0x40);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x23);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, NT36672A_RELOAD_CMD2, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD2_P3);
 	/* dimming enable */
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x01, 0x84);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x05, 0x2d);
@@ -313,14 +340,11 @@ static void tianma_fhd_video_send_init_cmds(struct mipi_dsi_multi_context *dsi_c
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x65, 0xc3);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x66, 0xba);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x67, 0xb3);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x25);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD2_P5);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x05, 0x04);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x26);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD2_TP1);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x1c, 0xaf);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD1);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x51, 0xff);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x53, 0x24);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x55, 0x00);
@@ -330,21 +354,19 @@ static void tianma_fhd_video_send_init_cmds(struct mipi_dsi_multi_context *dsi_c
 	mipi_dsi_msleep(dsi_ctx, 70);
 	mipi_dsi_dcs_set_display_on_multi(dsi_ctx);
 
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x24);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD2_P4);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc3, 0x01);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc4, 0x54);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, NT36672A_PAGE_SEL, NT36672A_PAGE_CMD1);
 
 	mipi_dsi_msleep(dsi_ctx, 120);
 }
 
 static void tianma_fhd_video_send_deinit_cmds(struct mipi_dsi_multi_context *dsi_ctx)
 {
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x24);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xfb, 0x01);
+	nt36672a_set_page(dsi_ctx, NT36672A_PAGE_CMD2_P4);
 	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xc3, 0x01);
-	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xff, 0x10);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, NT36672A_PAGE_SEL, NT36672A_PAGE_CMD1);
 
 	/* Reset error to continue with display off even if send_cmds failed */
 	dsi_ctx->accum_err = 0;
