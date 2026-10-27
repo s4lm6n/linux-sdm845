@@ -872,14 +872,21 @@
 		 * Higher voltage sink PDOs will be added once the charger
 		 * driver programs the allowed USBIN adapter voltage.
 		 */
-		power-role = "sink";
+		power-role = "dual";
 		data-role = "dual";
-		self-powered;
+		try-power-role = "sink";
 
+		source-pdos = <PDO_FIXED(5000, 3000,
+					 PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
 		sink-pdos = <PDO_FIXED(5000, 3000,
+				       PDO_FIXED_DUAL_ROLE |
 				       PDO_FIXED_USB_COMM |
 				       PDO_FIXED_DATA_SWAP)>;
 		op-sink-microwatt = <7600000>;
+
+		vbus-supply = <&pmi8998_vbus>;
 
 		ports {
 			#address-cells = <1>;
