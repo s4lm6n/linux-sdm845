@@ -615,7 +615,10 @@
 		"RX_BIAS", "MCLK",
 		"AMIC1", "MIC BIAS1",
 		"AMIC2", "MIC BIAS2",
-		"AMIC3", "MIC BIAS3";
+		"AMIC3", "MIC BIAS3",
+		"AMIC1", "MCLK",
+		"AMIC2", "MCLK",
+		"AMIC3", "MCLK";
 
 	mm1-dai-link {
 		link-name = "MultiMedia1";
