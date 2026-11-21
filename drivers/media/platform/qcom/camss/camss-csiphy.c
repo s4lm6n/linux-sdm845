@@ -201,6 +201,44 @@ static int csiphy_set_clock_rates_legacy(struct csiphy_device *csiphy)
  *
  * Return 0 on success or a negative error code otherwise
  */
+/*
+ * csiphy_update_lanes - Use the lane count of the connected source
+ * @csiphy: CSIPHY device
+ *
+ * A source such as a video mux can connect transmitters using fewer data
+ * lanes than described on the CSIPHY endpoint. Use the lane count it
+ * reports through get_mbus_config(), never more than the endpoint has.
+ */
+void csiphy_update_lanes(struct csiphy_device *csiphy)
+{
+	struct v4l2_mbus_config mbus_cfg = {};
+	struct csiphy_lanes_cfg *lncfg;
+	struct v4l2_subdev *sd;
+	struct media_pad *pad;
+	unsigned int lanes;
+
+	if (!csiphy->cfg.csi2)
+		return;
+
+	lncfg = &csiphy->cfg.csi2->lane_cfg;
+	lncfg->num_data = lncfg->num_data_max;
+
+	pad = media_pad_remote_pad_first(&csiphy->pads[MSM_CSIPHY_PAD_SINK]);
+	if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+		return;
+
+	sd = media_entity_to_v4l2_subdev(pad->entity);
+	if (v4l2_subdev_call(sd, pad, get_mbus_config, pad->index, &mbus_cfg))
+		return;
+
+	if (mbus_cfg.type != lncfg->phy_cfg)
+		return;
+
+	lanes = mbus_cfg.bus.mipi_csi2.num_data_lanes;
+	if (lanes && lanes < lncfg->num_data_max)
+		lncfg->num_data = lanes;
+}
+
 static int csiphy_set_power_legacy(struct v4l2_subdev *sd, int on)
 {
 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
@@ -208,6 +246,8 @@ static int csiphy_set_power_legacy(struct v4l2_subdev *sd, int on)
 
 	if (on) {
 		int ret;
+
+		csiphy_update_lanes(csiphy);
 
 		ret = pm_runtime_resume_and_get(dev);
 		if (ret < 0)
@@ -395,10 +435,12 @@ static int csiphy_set_stream_legacy(struct v4l2_subdev *sd, int enable)
 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
 	int ret = 0;
 
-	if (enable)
+	if (enable) {
+		csiphy_update_lanes(csiphy);
 		ret = csiphy_stream_on_legacy(csiphy);
-	else
+	} else {
 		csiphy_stream_off_legacy(csiphy);
+	}
 
 	return ret;
 }
@@ -415,10 +457,12 @@ static int csiphy_set_stream(struct v4l2_subdev *sd, int enable)
 	struct csiphy_device *csiphy = v4l2_get_subdevdata(sd);
 	int ret = 0;
 
-	if (enable)
+	if (enable) {
+		csiphy_update_lanes(csiphy);
 		ret = csiphy_stream_on(csiphy);
-	else
+	} else {
 		csiphy_stream_off(csiphy);
+	}
 
 	return ret;
 }
