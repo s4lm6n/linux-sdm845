@@ -314,16 +314,23 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 				   union power_supply_propval *val)
 {
 	struct pmi8998_fg_chip *chip = power_supply_get_drvdata(psy);
+	union power_supply_propval chg_val;
 	int temp, ret = 0;
 
 	dev_dbg(chip->dev, "Getting property: %d", psp);
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
-		/* Get status from charger if available */
+		/*
+		 * Get status from charger if available. Ask it every time:
+		 * the status cached by the notifier goes stale when the
+		 * charger reports a change before its state has settled.
+		 */
 		if (chip->chg_psy &&
-		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
-			val->intval = chip->status;
+		    !power_supply_get_property(chip->chg_psy,
+					       POWER_SUPPLY_PROP_STATUS, &chg_val) &&
+		    chg_val.intval != POWER_SUPPLY_STATUS_UNKNOWN) {
+			val->intval = chg_val.intval;
 		} else {
 			/*
 			 * Fall back to capacity and current-based
