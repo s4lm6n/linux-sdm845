@@ -553,7 +553,7 @@
 		vdddo-supply = <&cam_iovdd>;
 
 		orientation = <0>;
-		rotation = <90>;
+		rotation = <270>;
 
 		port {
 			ov7251_ep: endpoint {
