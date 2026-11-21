@@ -802,6 +802,29 @@
 	status = "okay";
 };
 
+&i2c10 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	/* IR illuminator for the face unlock camera */
+	led-controller@63 {
+		compatible = "ti,lm3644";
+		reg = <0x63>;
+
+		enable-gpios = <&tlmm 93 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&ir_led_default>;
+		pinctrl-names = "default";
+
+		led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_IR>;
+			led-max-microamp = <50000>;
+			flash-max-microamp = <500000>;
+			flash-max-timeout-us = <400000>;
+		};
+	};
+};
+
 &sdhc_2 {
 	status = "okay";
 
@@ -935,6 +958,24 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <81 4>;
+
+	ir_led_default: ir-led-default-state {
+		hwen-pins {
+			pins = "gpio93";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		/* torch and TX inputs of the LED driver are not used */
+		ctrl-pins {
+			pins = "gpio96", "gpio135";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+	};
 
 	cam1_default: cam-rear-aux-default-state {
 		rst-pins {
