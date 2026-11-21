@@ -755,6 +755,9 @@ err_parent_put:
  *
  * Return 0 on success or a negative error code otherwise
  */
+static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg,
+				int num_lanes);
+
 static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
@@ -774,6 +777,22 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+
+		/* The source may have changed since the link was set up */
+		if (!csid->testgen.enabled && !csid->tpg_linked) {
+			struct csiphy_device *csiphy =
+				&csid->camss->csiphy[csid->phy.csiphy_id];
+			struct csiphy_lanes_cfg *lane_cfg;
+
+			csiphy_update_lanes(csiphy);
+			if (csiphy->cfg.csi2) {
+				lane_cfg = &csiphy->cfg.csi2->lane_cfg;
+				csid->phy.lane_cnt = lane_cfg->num_data;
+				csid->phy.lane_assign =
+					csid_get_lane_assign(lane_cfg,
+							     lane_cfg->num_data);
+			}
+		}
 	}
 
 	if (csid->phy.need_vc_update) {
@@ -1292,6 +1311,7 @@ static int csid_link_setup(struct media_entity *entity,
 
 			csid->phy.csiphy_id = csiphy->id;
 
+			csiphy_update_lanes(csiphy);
 			lane_cfg = &csiphy->cfg.csi2->lane_cfg;
 			csid->phy.lane_cnt = lane_cfg->num_data;
 			if (lane_cfg->phy_cfg == V4L2_MBUS_CSI2_CPHY)
