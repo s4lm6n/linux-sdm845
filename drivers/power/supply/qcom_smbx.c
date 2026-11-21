@@ -1294,10 +1294,12 @@ static const struct smb_init_register smb2_init_seq[] = {
 	{ .addr = USBIN_AICL_OPTIONS_CFG,
 	  .mask = USBIN_AICL_START_AT_MAX_BIT | USBIN_AICL_ADC_EN_BIT |
 		  USBIN_AICL_EN_BIT | SUSPEND_ON_COLLAPSE_USBIN_BIT |
+		  USBIN_AICL_PERIODIC_RERUN_EN_BIT |
 		  USBIN_HV_COLLAPSE_RESPONSE_BIT |
 		  USBIN_LV_COLLAPSE_RESPONSE_BIT,
 	  .val = USBIN_HV_COLLAPSE_RESPONSE_BIT |
-		 USBIN_LV_COLLAPSE_RESPONSE_BIT | USBIN_AICL_EN_BIT },
+		 USBIN_LV_COLLAPSE_RESPONSE_BIT | USBIN_AICL_EN_BIT |
+		 USBIN_AICL_PERIODIC_RERUN_EN_BIT },
 	/*
 	 * Set pre charge current to default, the OnePlus 6 bootloader
 	 * sets this very conservatively.
