@@ -5304,6 +5304,7 @@ static int camss_parse_endpoint_node(struct device *dev,
 
 	mipi_csi2 = &vep.bus.mipi_csi2;
 	lncfg->num_data = mipi_csi2->num_data_lanes;
+	lncfg->num_data_max = lncfg->num_data;
 	lncfg->phy_cfg = vep.bus_type;
 
 	if (lncfg->phy_cfg != V4L2_MBUS_CSI2_CPHY) {

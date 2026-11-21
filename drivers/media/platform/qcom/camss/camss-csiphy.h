@@ -40,6 +40,7 @@ struct csiphy_lane {
 struct csiphy_lanes_cfg {
 	enum v4l2_mbus_type phy_cfg;
 	int num_data;
+	int num_data_max;
 	struct csiphy_lane *data;
 	struct csiphy_lane clk;
 };
@@ -141,5 +142,7 @@ extern const struct csiphy_formats csiphy_formats_sdm845;
 
 extern const struct csiphy_hw_ops csiphy_ops_2ph_1_0;
 extern const struct csiphy_hw_ops csiphy_ops_3ph_1_0;
+
+void csiphy_update_lanes(struct csiphy_device *csiphy);
 
 #endif /* QC_MSM_CAMSS_CSIPHY_H */
