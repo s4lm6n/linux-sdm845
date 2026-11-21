@@ -674,6 +674,26 @@ void qrtr_endpoint_hello(struct qrtr_endpoint *ep)
 EXPORT_SYMBOL_GPL(qrtr_endpoint_hello);
 
 /**
+ * qrtr_node_flush_hello() - make sure our HELLO to a node has been sent
+ * @nid: node id of the remote
+ *
+ * Non-HELLO packets to a node are rejected with -EAGAIN until the HELLO
+ * queued at endpoint registration has gone out. Run that work now so that
+ * the name server can reply to the remote's HELLO with its service list.
+ */
+void qrtr_node_flush_hello(unsigned int nid)
+{
+	struct qrtr_node *node;
+
+	node = qrtr_node_lookup(nid);
+	if (!node)
+		return;
+
+	flush_delayed_work(&node->say_hello);
+	qrtr_node_release(node);
+}
+
+/**
  * qrtr_endpoint_register() - register a new endpoint
  * @ep: endpoint to register
  * @nid: desired node id; may be QRTR_EP_NID_AUTO for auto-assignment
