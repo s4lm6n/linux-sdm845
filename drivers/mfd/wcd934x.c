@@ -89,6 +89,8 @@ static bool wcd934x_is_volatile_register(struct device *dev, unsigned int reg)
 	case WCD934X_ANA_MBHC_MECH:
 	case WCD934X_ANA_MBHC_ELECT:
 	case WCD934X_ANA_MBHC_ZDET:
+	case WCD934X_MBHC_NEW_FSM_STATUS:
+	case WCD934X_MBHC_NEW_ADC_RESULT:
 	case WCD934X_ANA_MICB2:
 	case WCD934X_ANA_RCO:
 	case WCD934X_ANA_BIAS:
