@@ -2177,6 +2177,9 @@ static int wcd934x_init_dmic(struct snd_soc_component *comp)
 	if (ret)
 		return ret;
 
+	/* MBHC scales its ADC thresholds by the MIC BIAS2 voltage */
+	wcd->mbhc_cfg.micb_mv = wcd->common.micb_mv[1];
+
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB1,
 				      WCD934X_MICB_VAL_MASK, wcd->common.micb_vout[0]);
 	snd_soc_component_update_bits(comp, WCD934X_ANA_MICB2,
@@ -5863,7 +5866,6 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	cfg->anc_micbias = MIC_BIAS_2;
 	cfg->v_hs_max = WCD_MBHC_HS_V_MAX;
 	cfg->num_btn = WCD934X_MBHC_MAX_BUTTONS;
-	cfg->micb_mv = wcd->common.micb_mv[1];
 	cfg->linein_th = 5000;
 	cfg->hs_thr = 1700;
 	cfg->hph_thr = 50;
