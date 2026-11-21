@@ -197,6 +197,24 @@
 		enable-active-high; // FIXME
 		gpio = <&pm8998_gpios 11 GPIO_ACTIVE_HIGH>;
 	};
+
+	cam2_avdd: reg-cam2-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_avdd";
+		enable-active-high;
+		gpio = <&tlmm 29 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&cam2_avdd_default>;
+		pinctrl-names = "default";
+	};
+
+	cam2_dvdd: reg-cam2-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam2_dvdd";
+		regulator-min-microvolt = <1350000>;
+		regulator-max-microvolt = <1350000>;
+		enable-active-high;
+		gpio = <&pm8998_gpios 9 GPIO_ACTIVE_HIGH>;
+	};
 };
 
 &adsp_pas {
@@ -314,6 +332,15 @@
 				remote-endpoint = <&imx363_ep>;
 			};
 		};
+
+		port@2 {
+			reg = <2>;
+			csiphy2_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&s5k3t1_ep>;
+			};
+		};
 	};
 };
 
@@ -347,6 +374,34 @@
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <636000000>;
 				remote-endpoint = <&csiphy0_ep>;
+			};
+		};
+	};
+
+	camera@2d {
+		compatible = "samsung,s5k3t1";
+		reg = <0x2d>;
+
+		reset-gpios = <&tlmm 104 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam2_default &cam_mclk2_default>;
+		pinctrl-names = "default";
+
+		clocks = <&clock_camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&clock_camcc CAM_CC_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		vdda-supply = <&cam2_avdd>;
+		vddio-supply = <&cam_iovdd>;
+		vddd-supply = <&cam2_dvdd>;
+
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			s5k3t1_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <672000000 600000000>;
+				remote-endpoint = <&csiphy2_ep>;
 			};
 		};
 	};
@@ -721,6 +776,20 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <81 4>;
+
+	cam2_default: cam-front-default-state {
+		pins = "gpio104";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam2_avdd_default: cam-front-avdd-default-state {
+		pins = "gpio29";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 
 	cam0_default: cam-rear-default-state {
 		rst-pins {
