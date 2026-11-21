@@ -73,24 +73,32 @@ static inline struct nt36672a_panel *to_nt36672a_panel(struct drm_panel *panel)
 static void nt36672a_panel_power_off(struct drm_panel *panel)
 {
 	struct nt36672a_panel *pinfo = to_nt36672a_panel(panel);
-	int ret;
+	int i;
 
 	gpiod_set_value(pinfo->reset_gpio, 1);
 
-	ret = regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
-	if (ret)
-		dev_err(panel->dev, "regulator_bulk_disable failed %d\n", ret);
+	/* Reverse of the power-on order: vddneg (IBB), vddpos (LAB), vddio */
+	for (i = ARRAY_SIZE(pinfo->supplies) - 1; i >= 0; i--)
+		regulator_disable(pinfo->supplies[i].consumer);
 }
 
-static int nt36672a_panel_unprepare(struct drm_panel *panel)
+static int nt36672a_panel_disable(struct drm_panel *panel)
 {
 	struct nt36672a_panel *pinfo = to_nt36672a_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->link };
+
+	/* The off sequence is sent in HS mode */
+	pinfo->link->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	/* send off cmds */
 	if (pinfo->desc->send_deinit_cmds)
 		pinfo->desc->send_deinit_cmds(&dsi_ctx);
 
+	return dsi_ctx.accum_err;
+}
+
+static int nt36672a_panel_unprepare(struct drm_panel *panel)
+{
 	nt36672a_panel_power_off(panel);
 
 	return 0;
@@ -98,17 +106,32 @@ static int nt36672a_panel_unprepare(struct drm_panel *panel)
 
 static int nt36672a_panel_power_on(struct nt36672a_panel *pinfo)
 {
+	struct regulator_bulk_data *s = pinfo->supplies;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
-	if (ret < 0)
+	/*
+	 * Follow the downstream (vendor) power-up sequence: vddio, 20ms,
+	 * then vddpos (LAB) followed by vddneg (IBB), 20ms. Enabling all
+	 * three at once can trip the LAB/IBB over-current protection.
+	 */
+	ret = regulator_enable(s[0].consumer);
+	if (ret)
 		return ret;
+	usleep_range(20000, 21000);
+
+	ret = regulator_enable(s[1].consumer);
+	if (ret)
+		goto err_vddio;
+
+	ret = regulator_enable(s[2].consumer);
+	if (ret)
+		goto err_vddpos;
+	usleep_range(20000, 21000);
 
 	/*
-	 * As per downstream kernel, Reset sequence of Tianma FHD panel requires the panel to
-	 * be out of reset for 10ms, followed by being held in reset for 10ms. But for Android
-	 * AOSP, we needed to bump it upto 200ms otherwise we get white screen sometimes.
-	 * FIXME: Try to reduce this 200ms to a lesser value.
+	 * Downstream uses a 10ms reset pulse, but that sometimes leaves the
+	 * panel white; hold reset for 200ms on each edge as the driver did
+	 * before.
 	 */
 	gpiod_set_value(pinfo->reset_gpio, 1);
 	msleep(200);
@@ -116,21 +139,33 @@ static int nt36672a_panel_power_on(struct nt36672a_panel *pinfo)
 	msleep(200);
 
 	return 0;
+
+err_vddpos:
+	regulator_disable(s[1].consumer);
+err_vddio:
+	regulator_disable(s[0].consumer);
+	return ret;
 }
 
 static int nt36672a_panel_prepare(struct drm_panel *panel)
 {
+	return nt36672a_panel_power_on(to_nt36672a_panel(panel));
+}
+
+static int nt36672a_panel_enable(struct drm_panel *panel)
+{
 	struct nt36672a_panel *pinfo = to_nt36672a_panel(panel);
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = pinfo->link };
 
-	dsi_ctx.accum_err = nt36672a_panel_power_on(pinfo);
+	/*
+	 * Send the init sequence in LP mode if the panel asks for it
+	 * (downstream "dsi_lp_mode"); .disable cleared the flag.
+	 */
+	pinfo->link->mode_flags |= pinfo->desc->mode_flags & MIPI_DSI_MODE_LPM;
 
 	/* send init cmds */
 	if (pinfo->desc->send_init_cmds)
 		pinfo->desc->send_init_cmds(&dsi_ctx);
-
-	if (dsi_ctx.accum_err < 0)
-		gpiod_set_value(pinfo->reset_gpio, 0);
 
 	return dsi_ctx.accum_err;
 }
@@ -159,6 +194,8 @@ static int nt36672a_panel_get_modes(struct drm_panel *panel,
 }
 
 static const struct drm_panel_funcs panel_funcs = {
+	.enable = nt36672a_panel_enable,
+	.disable = nt36672a_panel_disable,
 	.unprepare = nt36672a_panel_unprepare,
 	.prepare = nt36672a_panel_prepare,
 	.get_modes = nt36672a_panel_get_modes,
