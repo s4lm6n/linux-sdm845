@@ -29,6 +29,8 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep);
 
 void qrtr_endpoint_hello(struct qrtr_endpoint *ep);
 
+void qrtr_node_flush_hello(unsigned int nid);
+
 int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len);
 
 int qrtr_ns_init(void);
