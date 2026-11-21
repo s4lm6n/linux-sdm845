@@ -27,6 +27,7 @@ struct video_mux {
 	struct mux_control *mux;
 	struct mutex lock;
 	int active;
+	struct v4l2_mbus_config *mbus_cfg;
 };
 
 static const struct v4l2_mbus_framefmt video_mux_format_mbus_default = {
@@ -302,9 +303,34 @@ static int video_mux_init_state(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int video_mux_get_mbus_config(struct v4l2_subdev *sd,
+				     unsigned int pad,
+				     struct v4l2_mbus_config *config)
+{
+	struct video_mux *vmux = v4l2_subdev_to_video_mux(sd);
+	int ret = 0;
+
+	if (pad != sd->entity.num_pads - 1)
+		return -EINVAL;
+
+	mutex_lock(&vmux->lock);
+
+	/* Report the bus configuration of the active input endpoint */
+	if (vmux->active < 0 || !vmux->mbus_cfg ||
+	    vmux->mbus_cfg[vmux->active].type == V4L2_MBUS_UNKNOWN)
+		ret = -ENOIOCTLCMD;
+	else
+		*config = vmux->mbus_cfg[vmux->active];
+
+	mutex_unlock(&vmux->lock);
+
+	return ret;
+}
+
 static const struct v4l2_subdev_pad_ops video_mux_pad_ops = {
 	.get_fmt = v4l2_subdev_get_fmt,
 	.set_fmt = video_mux_set_format,
+	.get_mbus_config = video_mux_get_mbus_config,
 };
 
 static const struct v4l2_subdev_ops video_mux_subdev_ops = {
@@ -337,7 +363,17 @@ static int video_mux_async_register(struct video_mux *vmux,
 
 	v4l2_async_subdev_nf_init(&vmux->notifier, &vmux->subdev);
 
+	vmux->mbus_cfg = devm_kcalloc(vmux->subdev.dev, num_input_pads,
+				      sizeof(*vmux->mbus_cfg), GFP_KERNEL);
+	if (!vmux->mbus_cfg) {
+		ret = -ENOMEM;
+		goto err_nf_cleanup;
+	}
+
 	for (i = 0; i < num_input_pads; i++) {
+		struct v4l2_fwnode_endpoint vep = {
+			.bus_type = V4L2_MBUS_UNKNOWN,
+		};
 		struct v4l2_async_connection *asd;
 		struct fwnode_handle *ep, *remote_ep;
 
@@ -346,6 +382,17 @@ static int video_mux_async_register(struct video_mux *vmux,
 			FWNODE_GRAPH_ENDPOINT_NEXT);
 		if (!ep)
 			continue;
+
+		/*
+		 * Remember the CSI-2 bus configuration of each input, so the
+		 * receiver can be configured for the selected one.
+		 */
+		if (!v4l2_fwnode_endpoint_parse(ep, &vep) &&
+		    (vep.bus_type == V4L2_MBUS_CSI2_DPHY ||
+		     vep.bus_type == V4L2_MBUS_CSI2_CPHY)) {
+			vmux->mbus_cfg[i].type = vep.bus_type;
+			vmux->mbus_cfg[i].bus.mipi_csi2 = vep.bus.mipi_csi2;
+		}
 
 		/* Skip dangling endpoints for backwards compatibility */
 		remote_ep = fwnode_graph_get_remote_endpoint(ep);
