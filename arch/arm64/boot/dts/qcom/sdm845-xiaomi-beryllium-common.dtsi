@@ -198,6 +198,22 @@
 		gpio = <&pm8998_gpios 11 GPIO_ACTIVE_HIGH>;
 	};
 
+	cam1_avdd: reg-cam1-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_avdd";
+		enable-active-high;
+		gpio = <&tlmm 79 GPIO_ACTIVE_HIGH>;
+	};
+
+	cam1_dvdd: reg-cam1-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_dvdd";
+		regulator-min-microvolt = <1350000>;
+		regulator-max-microvolt = <1350000>;
+		enable-active-high;
+		gpio = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+	};
+
 	cam2_avdd: reg-cam2-avdd {
 		compatible = "regulator-fixed";
 		regulator-name = "cam2_avdd";
@@ -333,6 +349,15 @@
 			};
 		};
 
+		port@1 {
+			reg = <1>;
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1>;
+				remote-endpoint = <&s5k5e8_ep>;
+			};
+		};
+
 		port@2 {
 			reg = <2>;
 			csiphy2_ep: endpoint {
@@ -402,6 +427,42 @@
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <672000000 600000000>;
 				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	status = "okay";
+
+	/*
+	 * Rear depth camera. The address depends on the module vendor: the
+	 * Sunny module answers at 0x2d, the Q-Tech one at 0x18.
+	 */
+	camera@2d {
+		compatible = "samsung,s5k5e8";
+		reg = <0x2d>;
+
+		reset-gpios = <&tlmm 28 GPIO_ACTIVE_LOW>;
+		pinctrl-0 = <&cam1_default &cam_mclk1_default>;
+		pinctrl-names = "default";
+
+		clocks = <&clock_camcc CAM_CC_MCLK1_CLK>;
+		assigned-clocks = <&clock_camcc CAM_CC_MCLK1_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		vdda-supply = <&cam1_avdd>;
+		vddd-supply = <&cam1_dvdd>;
+		vddio-supply = <&cam_iovdd>;
+
+		orientation = <1>;
+		rotation = <270>;
+
+		port {
+			s5k5e8_ep: endpoint {
+				data-lanes = <1 2>;
+				link-frequencies = /bits/ 64 <418000000>;
+				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
 	};
@@ -776,6 +837,37 @@
 
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <81 4>;
+
+	cam1_default: cam-rear-aux-default-state {
+		rst-pins {
+			pins = "gpio28";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		supply-pins {
+			pins = "gpio79", "gpio92";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		/*
+		 * CSIPHY1 is shared with the IR camera through a MIPI switch:
+		 * GPIO8 is its active low output enable, GPIO36 selects the
+		 * IR camera when high. Keep it on the depth camera until the
+		 * switch is described as a video mux together with the IR
+		 * camera.
+		 */
+		mipi-switch-pins {
+			pins = "gpio8", "gpio36";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+			output-low;
+		};
+	};
 
 	cam2_default: cam-front-default-state {
 		pins = "gpio104";
