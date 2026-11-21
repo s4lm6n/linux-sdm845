@@ -214,6 +214,72 @@
 		gpio = <&tlmm 92 GPIO_ACTIVE_HIGH>;
 	};
 
+	cam3_avdd: reg-cam3-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_avdd";
+		enable-active-high;
+		gpio = <&tlmm 91 GPIO_ACTIVE_HIGH>;
+	};
+
+	/*
+	 * Switching GPIO7 while the modem boots makes the modem crash with an
+	 * XPU violation, which also takes down wifi. Keep it on.
+	 */
+	cam3_dvdd: reg-cam3-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam3_dvdd";
+		enable-active-high;
+		gpio = <&tlmm 7 GPIO_ACTIVE_HIGH>;
+		regulator-boot-on;
+		regulator-always-on;
+	};
+
+	/*
+	 * MIPI switch in front of CSIPHY1: GPIO36 selects the IR camera when
+	 * high, GPIO8 is its active low output enable and stays low.
+	 */
+	csiphy1_mux_ctrl: mux-controller {
+		compatible = "gpio-mux";
+		#mux-control-cells = <0>;
+		mux-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&csiphy1_mux_default>;
+		pinctrl-names = "default";
+	};
+
+	csiphy1-video-mux {
+		compatible = "video-mux";
+		mux-controls = <&csiphy1_mux_ctrl>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+
+			csiphy1_mux_in0: endpoint {
+				data-lanes = <1 2>;
+				remote-endpoint = <&s5k5e8_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			csiphy1_mux_in1: endpoint {
+				data-lanes = <1>;
+				remote-endpoint = <&ov7251_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+
+			csiphy1_mux_out: endpoint {
+				remote-endpoint = <&csiphy1_ep>;
+			};
+		};
+	};
+
 	cam2_avdd: reg-cam2-avdd {
 		compatible = "regulator-fixed";
 		regulator-name = "cam2_avdd";
@@ -354,7 +420,7 @@
 			csiphy1_ep: endpoint {
 				clock-lanes = <7>;
 				data-lanes = <0 1>;
-				remote-endpoint = <&s5k5e8_ep>;
+				remote-endpoint = <&csiphy1_mux_out>;
 			};
 		};
 
@@ -462,7 +528,37 @@
 			s5k5e8_ep: endpoint {
 				data-lanes = <1 2>;
 				link-frequencies = /bits/ 64 <418000000>;
-				remote-endpoint = <&csiphy1_ep>;
+				remote-endpoint = <&csiphy1_mux_in0>;
+			};
+		};
+	};
+
+	/* IR camera for face unlock */
+	camera@60 {
+		compatible = "ovti,ov7251";
+		reg = <0x60>;
+
+		enable-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&cam3_default &cam_mclk3_default>;
+		pinctrl-names = "default";
+
+		clocks = <&clock_camcc CAM_CC_MCLK3_CLK>;
+		clock-names = "xclk";
+		assigned-clocks = <&clock_camcc CAM_CC_MCLK3_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		vdda-supply = <&cam3_avdd>;
+		vddd-supply = <&cam3_dvdd>;
+		vdddo-supply = <&cam_iovdd>;
+
+		orientation = <0>;
+		rotation = <90>;
+
+		port {
+			ov7251_ep: endpoint {
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <240000000>;
+				remote-endpoint = <&csiphy1_mux_in1>;
 			};
 		};
 	};
@@ -852,20 +948,29 @@
 			drive-strength = <2>;
 			bias-disable;
 		};
+	};
 
-		/*
-		 * CSIPHY1 is shared with the IR camera through a MIPI switch:
-		 * GPIO8 is its active low output enable, GPIO36 selects the
-		 * IR camera when high. Keep it on the depth camera until the
-		 * switch is described as a video mux together with the IR
-		 * camera.
-		 */
-		mipi-switch-pins {
-			pins = "gpio8", "gpio36";
+	cam3_default: cam-ir-default-state {
+		pins = "gpio7", "gpio25", "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	csiphy1_mux_default: csiphy1-mux-default-state {
+		oe-pins {
+			pins = "gpio8";
 			function = "gpio";
 			drive-strength = <2>;
 			bias-disable;
 			output-low;
+		};
+
+		sel-pins {
+			pins = "gpio36";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
 		};
 	};
 
