@@ -329,6 +329,13 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 
 static int ctrl_cmd_hello(struct sockaddr_qrtr *sq)
 {
+	/*
+	 * The remote's HELLO can be handled before our own HELLO to it has
+	 * been sent, in which case every announcement would fail with
+	 * -EAGAIN and the remote would never learn about our services.
+	 */
+	qrtr_node_flush_hello(sq->sq_node);
+
 	return announce_servers(sq);
 }
 
