@@ -698,8 +698,15 @@ static void smb_status_change_work(struct work_struct *work)
 	chip = container_of(work, struct smb_chip, status_change_work.work);
 
 	smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online)
+	if (!usb_online) {
+		/*
+		 * The plugin IRQ fires while VBUS is still decaying, so
+		 * listeners may have read a stale "charging" status. Tell
+		 * them again now that the input is gone.
+		 */
+		power_supply_changed(chip->chg_psy);
 		return;
+	}
 
 	for (count = 0; count < 3; count++) {
 		dev_dbg(chip->dev, "get charger type retry %d\n", count);
