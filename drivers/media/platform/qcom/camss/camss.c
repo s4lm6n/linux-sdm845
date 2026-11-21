@@ -5101,11 +5101,24 @@ struct media_pad *camss_find_sensor_pad(struct media_entity *entity)
 	struct media_pad *pad;
 
 	while (1) {
-		pad = &entity->pads[0];
-		if (!(pad->flags & MEDIA_PAD_FL_SINK))
-			return NULL;
+		struct media_pad *remote = NULL;
+		unsigned int i;
 
-		pad = media_pad_remote_pad_first(pad);
+		/*
+		 * Follow the enabled link, an entity such as a video mux has
+		 * several sink pads with only the selected one linked.
+		 */
+		for (i = 0; i < entity->num_pads; i++) {
+			pad = &entity->pads[i];
+			if (!(pad->flags & MEDIA_PAD_FL_SINK))
+				continue;
+
+			remote = media_pad_remote_pad_first(pad);
+			if (remote)
+				break;
+		}
+
+		pad = remote;
 		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
 			return NULL;
 
