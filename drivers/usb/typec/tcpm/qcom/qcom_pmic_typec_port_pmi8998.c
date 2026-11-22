@@ -341,6 +341,33 @@ out:
 	return ret;
 }
 
+/*
+ * Restarting the state machine doesn't raise an interrupt if it stays
+ * attached, and TCPM doesn't look at CC by itself when it starts toggling.
+ */
+static void pmi8998_typec_report_attached(struct pmic_typec_port *port)
+{
+	struct tcpm_port *tcpm_port;
+	unsigned int misc;
+
+	/* port_stop() may clear it while TCPM is still running */
+	mutex_lock(&port->vbus_lock);
+	tcpm_port = port->tcpm_port;
+	mutex_unlock(&port->vbus_lock);
+
+	if (!tcpm_port)
+		return;
+
+	if (regmap_read(port->regmap, port->base + TYPEC_MISC_STATUS_REG, &misc))
+		return;
+
+	if (!(misc & CC_ATTACHED))
+		return;
+
+	tcpm_vbus_change(tcpm_port);
+	tcpm_cc_change(tcpm_port);
+}
+
 static int pmi8998_typec_start_toggling(struct tcpc_dev *tcpc,
 					enum typec_port_type port_type,
 					enum typec_cc_status cc)
@@ -395,6 +422,10 @@ static int pmi8998_typec_start_toggling(struct tcpc_dev *tcpc,
 
 out:
 	spin_unlock_irqrestore(&port->lock, flags);
+
+	if (!ret)
+		pmi8998_typec_report_attached(port);
+
 	return ret;
 }
 
@@ -486,6 +517,9 @@ static int pmi8998_typec_port_start(struct pmic_typec *tcpm,
 	mutex_unlock(&port->vbus_lock);
 
 	enable_irq(port->irq_data[0].irq);
+
+	/* TCPM may have started toggling before it could be notified */
+	pmi8998_typec_report_attached(port);
 
 	return 0;
 }
