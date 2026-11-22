@@ -390,6 +390,29 @@ out:
 	return ret;
 }
 
+/*
+ * Restarting the state machine doesn't raise an interrupt if it stays
+ * attached, and TCPM doesn't look at CC by itself when it starts toggling.
+ */
+static void gen1_typec_report_attached(struct gen1_typec_port *port)
+{
+	/* port_stop() may clear it while TCPM is still running */
+	struct tcpm_port *tcpm_port = READ_ONCE(port->tcpm_port);
+	unsigned int status4;
+
+	if (!tcpm_port)
+		return;
+
+	if (regmap_read(port->regmap, port->base + TYPEC_STATUS_4_REG, &status4))
+		return;
+
+	if (!(status4 & CC_ATTACHED))
+		return;
+
+	tcpm_vbus_change(tcpm_port);
+	tcpm_cc_change(tcpm_port);
+}
+
 static int gen1_typec_start_toggling(struct tcpc_dev *tcpc,
 				     enum typec_port_type port_type,
 				     enum typec_cc_status cc)
@@ -443,6 +466,10 @@ static int gen1_typec_start_toggling(struct tcpc_dev *tcpc,
 
 out:
 	mutex_unlock(&port->lock);
+
+	if (!ret)
+		gen1_typec_report_attached(port);
+
 	return ret;
 }
 
@@ -527,6 +554,9 @@ static int gen1_typec_port_start(struct pmic_typec *tcpm,
 
 	port->tcpm_port = tcpm_port;
 	enable_irq(port->irq);
+
+	/* TCPM may have started toggling before it could be notified */
+	gen1_typec_report_attached(port);
 
 	return 0;
 }
