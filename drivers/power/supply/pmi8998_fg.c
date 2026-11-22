@@ -291,6 +291,53 @@ static int pmi8998_fg_get_temp_threshold(struct pmi8998_fg_chip *chip,
 	return 0;
 }
 
+/**
+ * @brief pmi8998_fg_set_temp_threshold() - Set a JEITA temperature threshold
+ *
+ * @param chip Pointer to chip
+ * @param reg Threshold register
+ * @param celsius Temperature in degrees Celsius
+ * @return int 0 on success, negative errno on error
+ */
+static int pmi8998_fg_set_temp_threshold(struct pmi8998_fg_chip *chip, u16 reg, int celsius)
+{
+	u8 val;
+
+	if (celsius < -30 || celsius > 97)
+		return -EINVAL;
+
+	/* Resolution is 0.5C. Base is -30C. */
+	val = (celsius + 30) * 2;
+
+	return pmi8998_fg_write(chip, &val, reg, 1);
+}
+
+/*
+ * The charger reduces current and voltage outside of the alert range of the
+ * battery, based on the comparison done by the fuel gauge.
+ */
+static int pmi8998_fg_init_soft_limits(struct pmi8998_fg_chip *chip)
+{
+	struct power_supply_battery_info *info = chip->batt_psy->battery_info;
+	int ret;
+
+	if (power_supply_battery_info_has_prop(info, POWER_SUPPLY_PROP_TEMP_ALERT_MIN)) {
+		ret = pmi8998_fg_set_temp_threshold(chip, BATT_INFO_JEITA_COOL,
+						    info->temp_alert_min);
+		if (ret)
+			return ret;
+	}
+
+	if (power_supply_battery_info_has_prop(info, POWER_SUPPLY_PROP_TEMP_ALERT_MAX)) {
+		ret = pmi8998_fg_set_temp_threshold(chip, BATT_INFO_JEITA_WARM,
+						    info->temp_alert_max);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 /*
  * Battery power supply
  */
@@ -629,6 +676,11 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, chip);
+
+	ret = pmi8998_fg_init_soft_limits(chip);
+	if (ret)
+		return dev_err_probe(chip->dev, ret,
+				     "Failed to set the temperature soft limits\n");
 
 	/* Get soc-delta IRQ */
 	irq = of_irq_get_byname(pdev->dev.of_node, "soc-delta");
