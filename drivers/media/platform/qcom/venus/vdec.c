@@ -5,6 +5,7 @@
  */
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/limits.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -24,6 +25,8 @@
 #include "pm_helpers.h"
 
 #define VDEC_EOS_BUF_SIZE	SZ_4K
+/* Not a buffer index, so that completing EOS doesn't return a client buffer */
+#define VDEC_EOS_TAG		U32_MAX
 
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
@@ -572,6 +575,7 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 		fdata.buffer_type = HFI_BUFFER_INPUT;
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
+		fdata.clnt_data = VDEC_EOS_TAG;
 
 		/* Send NULL EOS addr for only IRIS2 (SM8250),for firmware <= 1.0.87.
 		 * SC7280 also reports "1.0.<hash>" parsed as 1.0.0; restricting to IRIS2
