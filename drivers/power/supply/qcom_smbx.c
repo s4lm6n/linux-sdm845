@@ -105,6 +105,11 @@ enum smb_generation {
 #define JEITA_EN_HOT_SL_CCC_BIT				BIT(1)
 #define JEITA_EN_COLD_SL_CCC_BIT			BIT(0)
 
+#define JEITA_FVCOMP_CFG				0x91
+#define JEITA_CCCOMP_CFG				0x92
+#define SMB2_SOFT_LIMIT_CURRENT_UA			375000
+#define SMB2_SOFT_LIMIT_FV_DROP_UV			300000
+
 #define INT_RT_STS					0x310
 #define TYPE_C_CHANGE_RT_STS_BIT			BIT(7)
 #define USBIN_ICL_CHANGE_RT_STS_BIT			BIT(6)
@@ -1068,6 +1073,46 @@ static bool smb_batt_info_has_prop(struct power_supply_battery_info *batt_info,
 	return power_supply_battery_info_has_prop(batt_info, prop);
 }
 
+/*
+ * The hardware has a single current reduction for the cool and the warm zone.
+ * Size it for the cool one, and set it up before raising the current.
+ */
+static int smb2_set_charge_current(struct smb_chip *chip, unsigned int current_ua)
+{
+	const struct smb_match_data *data = chip->match_data;
+	unsigned int fcc_sel, soft_sel;
+	int rc;
+
+	if (current_ua > data->fcc_max_ua)
+		return -EINVAL;
+
+	fcc_sel = current_ua / data->fcc_step_ua;
+	soft_sel = min(fcc_sel, SMB2_SOFT_LIMIT_CURRENT_UA / data->fcc_step_ua);
+
+	rc = regmap_write(chip->regmap, chip->base + JEITA_CCCOMP_CFG,
+			  fcc_sel - soft_sel);
+	if (rc < 0)
+		return rc;
+
+	rc = regmap_write(chip->regmap, chip->base + JEITA_FVCOMP_CFG,
+			  SMB2_SOFT_LIMIT_FV_DROP_UV / data->fv_step_uv);
+	if (rc < 0)
+		return rc;
+
+	rc = regmap_update_bits(chip->regmap, chip->base + JEITA_EN_CFG,
+				JEITA_EN_HARDLIMIT_BIT |
+				JEITA_EN_HOT_SL_FCV_BIT | JEITA_EN_COLD_SL_FCV_BIT |
+				JEITA_EN_HOT_SL_CCC_BIT | JEITA_EN_COLD_SL_CCC_BIT,
+				JEITA_EN_HARDLIMIT_BIT |
+				JEITA_EN_HOT_SL_FCV_BIT | JEITA_EN_COLD_SL_FCV_BIT |
+				JEITA_EN_HOT_SL_CCC_BIT | JEITA_EN_COLD_SL_CCC_BIT);
+	if (rc < 0)
+		return rc;
+
+	return regmap_write(chip->regmap, chip->base + FAST_CHARGE_CURRENT_CFG,
+			    fcc_sel);
+}
+
 static int smb_power_supply_init(struct power_supply *psy)
 {
 	struct smb_chip *chip = power_supply_get_drvdata(psy);
@@ -1118,6 +1163,19 @@ static int smb_power_supply_init(struct power_supply *psy)
 		if (rc < 0) {
 			rc = dev_err_probe(chip->dev, rc,
 					   "could not set float voltage\n");
+			goto out_put_batt_info;
+		}
+	}
+
+	/* Only leave the 1 A default if we know where cool charging starts */
+	if (chip->gen == SMB2 &&
+	    smb_batt_info_has_prop(batt_info, POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX) &&
+	    smb_batt_info_has_prop(batt_info, POWER_SUPPLY_PROP_TEMP_ALERT_MIN)) {
+		rc = smb2_set_charge_current(chip,
+					     batt_info->constant_charge_current_max_ua);
+		if (rc < 0) {
+			rc = dev_err_probe(chip->dev, rc,
+					   "could not set charge current\n");
 			goto out_put_batt_info;
 		}
 	}
@@ -1363,7 +1421,9 @@ static const struct smb_init_register smb2_init_seq[] = {
 	/*
 	 * This overrides all of the current limit options exposed to userspace
 	 * and prevents the device from pulling more than ~1A. This is done
-	 * to minimise potential fire hazard risks.
+	 * to minimise potential fire hazard risks. It is only raised for
+	 * batteries described with a temperature alert range, see
+	 * smb2_set_charge_current().
 	 */
 	{ .addr = FAST_CHARGE_CURRENT_CFG,
 	  .mask = FAST_CHARGE_CURRENT_SETTING_MASK,
