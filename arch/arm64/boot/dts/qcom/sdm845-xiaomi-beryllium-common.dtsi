@@ -466,7 +466,6 @@
 		port {
 			imx363_ep: endpoint {
 				bus-type = <MEDIA_BUS_TYPE_CSI2_DPHY>;
-				clock-lanes = <1>;
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <636000000>;
 				remote-endpoint = <&csiphy0_ep>;
