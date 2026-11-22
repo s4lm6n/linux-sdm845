@@ -147,12 +147,14 @@
 	battery: battery {
 		compatible = "simple-battery";
 
+		/* Reduced current and voltage outside of 10-45 degrees */
+		alert-celsius = <10 45>;
+		constant-charge-current-max-microamp = <1950000>;
 		charge-full-design-microamp-hours = <4000000>;
 		charge-term-current-microamp = <200000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
 		operating-range-celsius = <0 60>;
-		alert-celsius = <15 45>;
 	};
 
 	vreg_s4a_1p8: vreg-s4a-1p8 {
