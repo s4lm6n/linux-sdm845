@@ -8,6 +8,7 @@
  * hardware found in pmi8998 and related PMICs.
  */
 
+#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
@@ -366,6 +367,10 @@ enum smb_generation {
 #define DCP_CURRENT_UA					1500000
 #define CURRENT_MAX_UA					DCP_CURRENT_UA
 
+#define APSD_MAX_RETRIES				5
+#define APSD_RETRY_MS					1000
+#define APSD_SLOW_RETRY_MS				10000
+
 /* PMI8998 registers represent current in increments of 1/40th of an amp. */
 #define SMB2_CURRENT_STEP_UA				25000
 /* clang-format on */
@@ -415,6 +420,7 @@ struct smb_match_data;
  * @initial_usb_suspend:	USB input suspend state before SMB5 setup
  * @initial_charge_enable: Charging enable state before hardware setup
  * @status_change_work: Worker to handle plug/unplug events
+ * @apsd_retries:	Failed source detections since the last plug event
  * @cable_irq:		USB plugin IRQ
  * @wakeup_enabled:	If the cable IRQ will cause a wakeup
  * @usb_in_i_chan:	USB_IN current measurement channel
@@ -436,6 +442,7 @@ struct smb_chip {
 	u8 initial_charge_enable;
 
 	struct delayed_work status_change_work;
+	atomic_t apsd_retries;
 	int cable_irq;
 	bool wakeup_enabled;
 
@@ -662,6 +669,11 @@ static int smb_get_prop_status(struct smb_chip *chip, int *val)
 	return smb_map_charge_status(chip, stat, val);
 }
 
+static bool smb_source_unidentified(struct smb_chip *chip)
+{
+	return atomic_read(&chip->apsd_retries) > APSD_MAX_RETRIES;
+}
+
 static inline int smb_get_current_limit(struct smb_chip *chip,
 					 unsigned int *val)
 {
@@ -690,9 +702,9 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
 
 static void smb_status_change_work(struct work_struct *work)
 {
-	unsigned int charger_type, current_ua;
+	unsigned int charger_type, current_ua, delay_ms;
 	int usb_online = 0;
-	int count, rc;
+	int count, retries, rc;
 	struct smb_chip *chip;
 
 	chip = container_of(work, struct smb_chip, status_change_work.work);
@@ -722,13 +734,33 @@ static void smb_status_change_work(struct work_struct *work)
 	}
 
 	if (rc < 0) {
+		retries = atomic_inc_return(&chip->apsd_retries);
+		delay_ms = APSD_RETRY_MS;
+
+		/*
+		 * APSD doesn't complete with a source that isn't detected on
+		 * CC. Settle for the SDP limit, but keep looking now and then
+		 * in case the plug gets seated properly.
+		 */
+		if (retries > APSD_MAX_RETRIES) {
+			delay_ms = APSD_SLOW_RETRY_MS;
+
+			if (retries == APSD_MAX_RETRIES + 1) {
+				dev_dbg(chip->dev, "unidentified power source\n");
+				smb_set_current_limit(chip, SDP_CURRENT_UA);
+				power_supply_changed(chip->chg_psy);
+			}
+		}
+
 		rc = regmap_update_bits(chip->regmap, chip->base + CMD_APSD,
 					APSD_RERUN_BIT, APSD_RERUN_BIT);
 		schedule_delayed_work(&chip->status_change_work,
-				      msecs_to_jiffies(1000));
+				      msecs_to_jiffies(delay_ms));
 		dev_dbg(chip->dev, "get charger type failed, rerun apsd\n");
 		return;
 	}
+
+	atomic_set(&chip->apsd_retries, 0);
 
 	switch (charger_type) {
 	case POWER_SUPPLY_USB_TYPE_CDP:
@@ -885,7 +917,19 @@ static int smb_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_ONLINE:
 		return smb_get_prop_usb_online(chip, &val->intval);
 	case POWER_SUPPLY_PROP_STATUS:
-		return smb_get_prop_status(chip, &val->intval);
+		rc = smb_get_prop_status(chip, &val->intval);
+		if (rc < 0)
+			return rc;
+
+		/*
+		 * The charger says it is charging even if the battery has to
+		 * make up for a weak source. Without knowing the source, leave
+		 * the verdict to the fuel gauge.
+		 */
+		if (val->intval == POWER_SUPPLY_STATUS_CHARGING &&
+		    smb_source_unidentified(chip))
+			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+		return 0;
 	case POWER_SUPPLY_PROP_HEALTH:
 		return smb_get_prop_health(chip, &val->intval);
 	case POWER_SUPPLY_PROP_USB_TYPE:
@@ -957,10 +1001,12 @@ static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
 
+	atomic_set(&chip->apsd_retries, 0);
 	power_supply_changed(chip->chg_psy);
 
-	schedule_delayed_work(&chip->status_change_work,
-			      msecs_to_jiffies(1500));
+	/* Not schedule_delayed_work(): a slow APSD retry may be pending */
+	mod_delayed_work(system_percpu_wq, &chip->status_change_work,
+			 msecs_to_jiffies(1500));
 
 	return IRQ_HANDLED;
 }
