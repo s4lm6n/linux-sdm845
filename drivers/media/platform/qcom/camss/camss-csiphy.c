@@ -169,7 +169,7 @@ static int csiphy_set_clock_rates_legacy(struct csiphy_device *csiphy)
 			 * The timer clock is only the reference for the
 			 * settle count and does not need to track the link
 			 * rate. Use the highest listed rate when the link is
-			 * faster than the table covers or unknown.`
+			 * faster than the table covers or unknown.
 			 */
 			if (j == clock->nfreqs || min_rate == 0)
 				j = clock->nfreqs - 1;
