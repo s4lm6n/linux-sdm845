@@ -644,6 +644,12 @@ struct ath10k_hw_params {
 	 * ATH10K_FW_FEATURE_MFP_SUPPORT.
 	 */
 	bool peer_pmf_support;
+
+	/* Firmware sends no HTT security indication for a pairwise key
+	 * removal (WMI_CIPHER_NONE install), so waiting for one would only
+	 * time out.
+	 */
+	bool no_pairwise_key_del_ind;
 };
 
 struct htt_resp;
