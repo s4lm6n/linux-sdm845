@@ -4,7 +4,7 @@
 #define __Q6AFE_H__
 #include "../common.h"
 
-#define AFE_PORT_MAX		(LPASS_MAX_PORT)
+#define AFE_PORT_MAX		(LPASS_MAX_PORT + 14)
 
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
@@ -190,6 +190,7 @@ struct q6afe_tdm_cfg {
 	u16	sync_mode;
 	u16	sync_src;
 	u16	nslots_per_frame;
+	u16	data_delay;
 	u16	slot_width;
 	u16	slot_mask;
 	u32	data_align_type;
