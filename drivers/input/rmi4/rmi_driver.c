@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/irq.h>
+#include <linux/mod_devicetable.h>
 #include <linux/pm.h>
 #include <linux/slab.h>
 #include <linux/of.h>
@@ -54,6 +55,7 @@ void rmi_free_function_list(struct rmi_device *rmi_dev)
 	data->fn_irq_bits = NULL;
 	data->current_irq_mask = NULL;
 	data->new_irq_mask = NULL;
+	data->irq_read_buf = NULL;
 
 	data->f01_container = NULL;
 	data->f34_container = NULL;
@@ -127,6 +129,32 @@ static int rmi_driver_process_config_requests(struct rmi_device *rmi_dev)
 	return 0;
 }
 
+static int rmi_read_irq_status(struct rmi_device *rmi_dev)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	u16 addr = data->f01_container->fd.data_base_addr;
+	int error;
+
+	if (!data->irq_read_buf)
+		return rmi_read_block(rmi_dev, addr + 1, data->irq_status,
+				      data->num_of_irq_regs);
+
+	/*
+	 * Some reduced-protocol controllers incur a significant delay when
+	 * reading starting from the unaligned F01 data_base_addr + 1 address.
+	 * Read from the aligned data_base_addr into a separate byte buffer so
+	 * data->irq_status remains properly aligned for unsigned long access.
+	 */
+	error = rmi_read_block(rmi_dev, addr, data->irq_read_buf,
+			       data->num_of_irq_regs + 1);
+	if (error < 0)
+		return error;
+
+	memcpy(data->irq_status, data->irq_read_buf + 1,
+	       data->num_of_irq_regs);
+	return 0;
+}
+
 static int rmi_process_interrupt_requests(struct rmi_device *rmi_dev)
 {
 	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
@@ -138,9 +166,7 @@ static int rmi_process_interrupt_requests(struct rmi_device *rmi_dev)
 		return 0;
 
 	if (!data->attn_data.data) {
-		error = rmi_read_block(rmi_dev,
-				data->f01_container->fd.data_base_addr + 1,
-				data->irq_status, data->num_of_irq_regs);
+		error = rmi_read_irq_status(rmi_dev);
 		if (error < 0) {
 			dev_err(dev, "Failed to read irqs, code=%d\n", error);
 			return error;
@@ -461,11 +487,87 @@ static int rmi_driver_reset_handler(struct rmi_device *rmi_dev)
 	return 0;
 }
 
+struct pdt_scan_state {
+	int empty_pages;
+	unsigned int pdt_count;
+	bool use_pdt_fallback;
+	DECLARE_BITMAP(seen_fns, 256);
+};
+
+static int rmi_read_pdt_entry_fallback(struct rmi_device *rmi_dev,
+				       struct pdt_entry *entry,
+				       struct pdt_scan_state *state,
+				       u16 pdt_address)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	const struct rmi_quirk_data *quirks = data->quirks;
+	const struct rmi_pdt_fallback_entry *fb;
+	u8 buf[RMI_PDT_ENTRY_SIZE - 2];
+	int error;
+
+	if (state->pdt_count >= quirks->num_pdt_fallback) {
+		entry->function_number = 0;
+		return 0;
+	}
+
+	error = rmi_read_block(rmi_dev, pdt_address, buf, sizeof(buf));
+	if (error) {
+		dev_err(&rmi_dev->dev,
+			"Read fallback PDT entry at %#06x failed, code: %d.\n",
+			pdt_address, error);
+		return error;
+	}
+
+	fb = &quirks->pdt_fallback[state->pdt_count++];
+	entry->page_start = pdt_address & RMI4_PAGE_MASK;
+	entry->query_base_addr = buf[0];
+	entry->command_base_addr = buf[1];
+	entry->control_base_addr = buf[2];
+	entry->data_base_addr = buf[3];
+	entry->interrupt_source_count = fb->interrupt_source_count;
+	entry->function_version = fb->function_version;
+	entry->function_number = fb->function_number;
+
+	return 0;
+}
+
+static void rmi_try_pdt_fallback(struct rmi_device *rmi_dev,
+				 struct pdt_entry *entry,
+				 struct pdt_scan_state *state,
+				 u16 pdt_address)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	const struct rmi_quirk_data *quirks = data->quirks;
+	const struct rmi_pdt_fallback_entry *fb;
+
+	if (!quirks || !quirks->pdt_fallback || !quirks->num_pdt_fallback)
+		return;
+
+	if (pdt_address != PDT_START_SCAN_LOCATION ||
+	    !RMI4_END_OF_PDT(entry->function_number))
+		return;
+
+	state->use_pdt_fallback = true;
+	rmi_dbg(RMI_DEBUG_CORE, &rmi_dev->dev,
+		"Using fallback PDT descriptors for reduced-protocol controller\n");
+
+	fb = &quirks->pdt_fallback[state->pdt_count++];
+	entry->interrupt_source_count = fb->interrupt_source_count;
+	entry->function_version = fb->function_version;
+	entry->function_number = fb->function_number;
+}
+
 static int rmi_read_pdt_entry(struct rmi_device *rmi_dev,
-			      struct pdt_entry *entry, u16 pdt_address)
+			      struct pdt_entry *entry,
+			      struct pdt_scan_state *state,
+			      u16 pdt_address)
 {
 	u8 buf[RMI_PDT_ENTRY_SIZE];
 	int error;
+
+	if (state->use_pdt_fallback)
+		return rmi_read_pdt_entry_fallback(rmi_dev, entry, state,
+						   pdt_address);
 
 	error = rmi_read_block(rmi_dev, pdt_address, buf, RMI_PDT_ENTRY_SIZE);
 	if (error) {
@@ -483,6 +585,8 @@ static int rmi_read_pdt_entry(struct rmi_device *rmi_dev,
 	entry->function_version = (buf[4] & RMI_PDT_FUNCTION_VERSION_MASK) >> 5;
 	entry->function_number = buf[5];
 
+	rmi_try_pdt_fallback(rmi_dev, entry, state, pdt_address);
+
 	return 0;
 }
 
@@ -498,12 +602,35 @@ static void rmi_driver_copy_pdt_to_fd(const struct pdt_entry *pdt,
 	fd->function_version = pdt->function_version;
 }
 
+static bool rmi_pdt_entry_is_valid(struct rmi_device *rmi_dev,
+				   struct pdt_scan_state *state, u8 fn)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+
+	if (state->use_pdt_fallback || !rmi_has_quirk(data, RMI_QUIRK_PDT_FILTER))
+		return true;
+
+	if (!rmi_is_known_function(fn)) {
+		rmi_dbg(RMI_DEBUG_CORE, &rmi_dev->dev,
+			"PDT has unknown function number %#02x\n", fn);
+		return false;
+	}
+
+	if (test_and_set_bit(fn, state->seen_fns)) {
+		rmi_dbg(RMI_DEBUG_CORE, &rmi_dev->dev,
+			"PDT has duplicate function number %#02x\n", fn);
+		return false;
+	}
+
+	return true;
+}
+
 #define RMI_SCAN_CONTINUE	0
 #define RMI_SCAN_DONE		1
 
 static int rmi_scan_pdt_page(struct rmi_device *rmi_dev,
 			     int page,
-			     int *empty_pages,
+			     struct pdt_scan_state *state,
 			     void *ctx,
 			     int (*callback)(struct rmi_device *rmi_dev,
 					     void *ctx,
@@ -519,28 +646,35 @@ static int rmi_scan_pdt_page(struct rmi_device *rmi_dev,
 	int retval;
 
 	for (addr = pdt_start; addr >= pdt_end; addr -= RMI_PDT_ENTRY_SIZE) {
-		error = rmi_read_pdt_entry(rmi_dev, &pdt_entry, addr);
+		error = rmi_read_pdt_entry(rmi_dev, &pdt_entry, state, addr);
 		if (error)
 			return error;
 
 		if (RMI4_END_OF_PDT(pdt_entry.function_number))
 			break;
 
+		if (!rmi_pdt_entry_is_valid(rmi_dev, state,
+					    pdt_entry.function_number))
+			continue;
+
 		retval = callback(rmi_dev, ctx, &pdt_entry);
 		if (retval != RMI_SCAN_CONTINUE)
 			return retval;
 	}
+
+	if (state->use_pdt_fallback)
+		return RMI_SCAN_DONE;
 
 	/*
 	 * Count number of empty PDT pages. If a gap of two pages
 	 * or more is found, stop scanning.
 	 */
 	if (addr == pdt_start)
-		++*empty_pages;
+		++state->empty_pages;
 	else
-		*empty_pages = 0;
+		state->empty_pages = 0;
 
-	return (data->bootloader_mode || *empty_pages >= 2) ?
+	return (data->bootloader_mode || state->empty_pages >= 2) ?
 					RMI_SCAN_DONE : RMI_SCAN_CONTINUE;
 }
 
@@ -549,11 +683,11 @@ int rmi_scan_pdt(struct rmi_device *rmi_dev, void *ctx,
 		 void *ctx, const struct pdt_entry *entry))
 {
 	int page;
-	int empty_pages = 0;
+	struct pdt_scan_state state = {};
 	int retval = RMI_SCAN_DONE;
 
 	for (page = 0; page <= RMI4_MAX_PAGE; page++) {
-		retval = rmi_scan_pdt_page(rmi_dev, page, &empty_pages,
+		retval = rmi_scan_pdt_page(rmi_dev, page, &state,
 					   ctx, callback);
 		if (retval != RMI_SCAN_CONTINUE)
 			break;
@@ -1044,6 +1178,52 @@ static int rmi_driver_remove(struct device *dev)
 	return 0;
 }
 
+static const struct rmi_pdt_fallback_entry rmi_oneplus6_pdt_fallback[] = {
+	{
+		.function_number = 0x34,
+		.function_version = 2,
+		.interrupt_source_count = 1,
+	},
+	{
+		.function_number = 0x01,
+		.function_version = 0,
+		.interrupt_source_count = 1,
+	},
+	{
+		.function_number = 0x12,
+		.function_version = 0,
+		.interrupt_source_count = 1,
+	},
+};
+
+static const struct rmi_quirk_data rmi_oneplus6_quirks = {
+	.flags = RMI_QUIRK_PDT_FILTER |
+		 RMI_QUIRK_ALIGNED_IRQ_READ |
+		 RMI_QUIRK_F12_HARDCODED_DESC |
+		 RMI_QUIRK_F01_PRODUCT_ID_REREAD,
+	.pdt_fallback = rmi_oneplus6_pdt_fallback,
+	.num_pdt_fallback = ARRAY_SIZE(rmi_oneplus6_pdt_fallback),
+};
+
+static const struct of_device_id rmi_machine_quirks[] = {
+	{ .compatible = "oneplus,enchilada", .data = &rmi_oneplus6_quirks },
+	{ .compatible = "oneplus,fajita", .data = &rmi_oneplus6_quirks },
+	{ /* sentinel */ }
+};
+
+static void rmi_probe_quirks(struct rmi_driver_data *data)
+{
+	struct rmi_device *rmi_dev = data->rmi_dev;
+
+	if (!rmi_dev->xport->dev->of_node)
+		return;
+
+	data->quirks = of_machine_get_match_data(rmi_machine_quirks);
+	if (data->quirks)
+		rmi_dbg(RMI_DEBUG_CORE, &rmi_dev->dev,
+			"Applying board-specific reduced-protocol quirks\n");
+}
+
 #ifdef CONFIG_OF
 static int rmi_driver_of_probe(struct device *dev,
 				struct rmi_device_platform_data *pdata)
@@ -1065,13 +1245,36 @@ static inline int rmi_driver_of_probe(struct device *dev,
 }
 #endif
 
+static int rmi_alloc_irq_memory(struct rmi_driver_data *data)
+{
+	struct device *dev = &data->rmi_dev->dev;
+	size_t size = BITS_TO_LONGS(data->irq_count) * sizeof(unsigned long);
+	size_t alloc_size = size * 4;
+	bool aligned_read = rmi_has_quirk(data, RMI_QUIRK_ALIGNED_IRQ_READ);
+
+	if (aligned_read)
+		alloc_size += data->num_of_irq_regs + 1;
+
+	data->irq_memory = devm_kzalloc(dev, alloc_size, GFP_KERNEL);
+	if (!data->irq_memory)
+		return -ENOMEM;
+
+	data->irq_status	= data->irq_memory + size * 0;
+	data->fn_irq_bits	= data->irq_memory + size * 1;
+	data->current_irq_mask	= data->irq_memory + size * 2;
+	data->new_irq_mask	= data->irq_memory + size * 3;
+	if (aligned_read)
+		data->irq_read_buf = data->irq_memory + size * 4;
+
+	return 0;
+}
+
 int rmi_probe_interrupts(struct rmi_driver_data *data)
 {
 	struct rmi_device *rmi_dev = data->rmi_dev;
 	struct device *dev = &rmi_dev->dev;
 	struct fwnode_handle *fwnode = rmi_dev->xport->dev->fwnode;
 	int irq_count = 0;
-	size_t size;
 	int retval;
 
 	/*
@@ -1104,19 +1307,11 @@ int rmi_probe_interrupts(struct rmi_driver_data *data)
 	data->irq_count = irq_count;
 	data->num_of_irq_regs = (data->irq_count + 7) / 8;
 
-	size = BITS_TO_LONGS(data->irq_count) * sizeof(unsigned long);
-	data->irq_memory = devm_kcalloc(dev, size, 4, GFP_KERNEL);
-	if (!data->irq_memory) {
-		dev_err(dev, "Failed to allocate memory for irq masks.\n");
-		return -ENOMEM;
-	}
+	retval = rmi_alloc_irq_memory(data);
+	if (retval)
+		return retval;
 
-	data->irq_status	= data->irq_memory + size * 0;
-	data->fn_irq_bits	= data->irq_memory + size * 1;
-	data->current_irq_mask	= data->irq_memory + size * 2;
-	data->new_irq_mask	= data->irq_memory + size * 3;
-
-	return retval;
+	return 0;
 }
 
 int rmi_init_functions(struct rmi_driver_data *data)
@@ -1191,6 +1386,7 @@ static int rmi_driver_probe(struct device *dev)
 	INIT_LIST_HEAD(&data->function_list);
 	INIT_KFIFO(data->attn_fifo);
 	data->rmi_dev = rmi_dev;
+	rmi_probe_quirks(data);
 	dev_set_drvdata(&rmi_dev->dev, data);
 
 	/*

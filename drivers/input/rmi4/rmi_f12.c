@@ -380,87 +380,58 @@ static int rmi_f12_config(struct rmi_function *fn)
 	return 0;
 }
 
-static int rmi_f12_probe(struct rmi_function *fn)
+static const struct rmi_register_desc_item rmi_f12_fallback_data1 = {
+	.reg = 1,
+	.reg_size = 10 * F12_DATA1_BYTES_PER_OBJ,
+	.num_subpackets = 10,
+};
+
+static void rmi_f12_setup_hardcoded_desc(struct rmi_function *fn,
+					 struct f12_data *f12)
 {
-	struct f12_data *f12;
-	int ret;
+	struct rmi_2d_sensor *sensor = &f12->sensor;
+
+	rmi_dbg(RMI_DEBUG_FN, &fn->dev,
+		"No register descriptors defined for F12, using fallback\n");
+
+	/*
+	 * No register descriptors exist on this reduced-protocol IC. Use
+	 * sensible defaults (10 fingers) and high max_x/max_y so DT clip
+	 * properties take precedence.
+	 */
+	f12->data1 = &rmi_f12_fallback_data1;
+	f12->data1_offset = 0;
+
+	sensor->pkt_size = f12->data1->reg_size;
+	sensor->attn_size = f12->data1->reg_size;
+	sensor->nbr_fingers = f12->data1->num_subpackets;
+	sensor->max_x = U16_MAX;
+	sensor->max_y = U16_MAX;
+	sensor->report_abs = 1;
+}
+
+static int rmi_f12_setup_from_descs(struct rmi_function *fn,
+				    struct f12_data *f12, u16 query_addr)
+{
 	struct rmi_device *rmi_dev = fn->rmi_dev;
-	char buf;
-	u16 query_addr = fn->fd.query_base_addr;
-	const struct rmi_register_desc_item *item;
-	struct rmi_2d_sensor *sensor;
-	struct rmi_device_platform_data *pdata = rmi_get_platform_data(rmi_dev);
 	struct rmi_driver_data *drvdata = dev_get_drvdata(&rmi_dev->dev);
+	struct rmi_2d_sensor *sensor = &f12->sensor;
+	const struct rmi_register_desc_item *item;
 	size_t data_offset = 0;
 	size_t pkt_size;
-	int irq_mask_size;
+	int ret;
 	int i;
-
-	rmi_dbg(RMI_DEBUG_FN, &fn->dev, "%s\n", __func__);
-
-	irq_mask_size = BITS_TO_LONGS(drvdata->irq_count);
-
-	ret = rmi_read(fn->rmi_dev, query_addr, &buf);
-	if (ret < 0) {
-		dev_err(&fn->dev, "Failed to read general info register: %d\n",
-			ret);
-		return -ENODEV;
-	}
-	++query_addr;
-
-	if (!(buf & BIT(0))) {
-		dev_err(&fn->dev,
-			"Behavior of F12 without register descriptors is undefined.\n");
-		return -ENODEV;
-	}
-
-	f12 = devm_kzalloc_flex(&fn->dev, *f12, irq_mask, irq_mask_size * 2);
-	if (!f12)
-		return -ENOMEM;
-
-	set_bit(fn->irq_pos, f12->irq_mask);
-	set_bit(fn->irq_pos + 1, f12->irq_mask + irq_mask_size);
-
-	f12->has_dribble = !!(buf & BIT(3));
-
-	if (fn->dev.of_node) {
-		ret = rmi_2d_sensor_of_probe(&fn->dev, &f12->sensor_pdata);
-		if (ret)
-			return ret;
-	} else {
-		f12->sensor_pdata = pdata->sensor_pdata;
-	}
 
 	ret = rmi_f12_read_register_descs(fn, f12, query_addr);
 	if (ret)
 		return ret;
 
-	sensor = &f12->sensor;
-	sensor->fn = fn;
-	f12->data_addr = fn->fd.data_base_addr;
 	pkt_size = rmi_register_desc_calc_size(&f12->data_reg_desc);
 	if (pkt_size > SZ_1M) {
 		dev_err(&fn->dev, "Invalid data packet size: %zu\n", pkt_size);
 		return -EINVAL;
 	}
 	sensor->pkt_size = pkt_size;
-
-	sensor->axis_align = f12->sensor_pdata.axis_align;
-
-	sensor->x_mm = f12->sensor_pdata.x_mm;
-	sensor->y_mm = f12->sensor_pdata.y_mm;
-	sensor->dribble = f12->sensor_pdata.dribble;
-
-	if (sensor->sensor_type == rmi_sensor_default)
-		sensor->sensor_type = f12->sensor_pdata.sensor_type;
-
-	rmi_dbg(RMI_DEBUG_FN, &fn->dev, "%s: data packet size: %u\n", __func__,
-		sensor->pkt_size);
-	sensor->data_pkt = devm_kmalloc(&fn->dev, sensor->pkt_size, GFP_KERNEL);
-	if (!sensor->data_pkt)
-		return -ENOMEM;
-
-	dev_set_drvdata(&fn->dev, f12);
 
 	ret = rmi_f12_read_sensor_tuning(f12);
 	if (ret)
@@ -530,6 +501,86 @@ static int rmi_f12_probe(struct rmi_function *fn)
 
 		data_offset += item->reg_size;
 	}
+
+	return 0;
+}
+
+static int rmi_f12_probe(struct rmi_function *fn)
+{
+	struct f12_data *f12;
+	int ret;
+	struct rmi_device *rmi_dev = fn->rmi_dev;
+	char buf;
+	u16 query_addr = fn->fd.query_base_addr;
+	struct rmi_2d_sensor *sensor;
+	struct rmi_device_platform_data *pdata = rmi_get_platform_data(rmi_dev);
+	struct rmi_driver_data *drvdata = dev_get_drvdata(&rmi_dev->dev);
+	bool has_reg_desc;
+	int irq_mask_size;
+
+	rmi_dbg(RMI_DEBUG_FN, &fn->dev, "%s\n", __func__);
+
+	irq_mask_size = BITS_TO_LONGS(drvdata->irq_count);
+
+	ret = rmi_read(fn->rmi_dev, query_addr, &buf);
+	if (ret < 0) {
+		dev_err(&fn->dev, "Failed to read general info register: %d\n",
+			ret);
+		return -ENODEV;
+	}
+	++query_addr;
+
+	has_reg_desc = !!(buf & BIT(0));
+	if (!has_reg_desc &&
+	    !rmi_has_quirk(drvdata, RMI_QUIRK_F12_HARDCODED_DESC)) {
+		dev_err(&fn->dev,
+			"Behavior of F12 without register descriptors is undefined.\n");
+		return -ENODEV;
+	}
+
+	f12 = devm_kzalloc_flex(&fn->dev, *f12, irq_mask, irq_mask_size * 2);
+	if (!f12)
+		return -ENOMEM;
+
+	set_bit(fn->irq_pos, f12->irq_mask);
+	set_bit(fn->irq_pos + 1, f12->irq_mask + irq_mask_size);
+
+	f12->has_dribble = !!(buf & BIT(3));
+
+	if (fn->dev.of_node) {
+		ret = rmi_2d_sensor_of_probe(&fn->dev, &f12->sensor_pdata);
+		if (ret)
+			return ret;
+	} else {
+		f12->sensor_pdata = pdata->sensor_pdata;
+	}
+
+	sensor = &f12->sensor;
+	sensor->fn = fn;
+	f12->data_addr = fn->fd.data_base_addr;
+	sensor->axis_align = f12->sensor_pdata.axis_align;
+	sensor->x_mm = f12->sensor_pdata.x_mm;
+	sensor->y_mm = f12->sensor_pdata.y_mm;
+	sensor->dribble = f12->sensor_pdata.dribble;
+
+	if (sensor->sensor_type == rmi_sensor_default)
+		sensor->sensor_type = f12->sensor_pdata.sensor_type;
+
+	dev_set_drvdata(&fn->dev, f12);
+
+	if (has_reg_desc) {
+		ret = rmi_f12_setup_from_descs(fn, f12, query_addr);
+		if (ret)
+			return ret;
+	} else {
+		rmi_f12_setup_hardcoded_desc(fn, f12);
+	}
+
+	rmi_dbg(RMI_DEBUG_FN, &fn->dev, "%s: data packet size: %u\n", __func__,
+		sensor->pkt_size);
+	sensor->data_pkt = devm_kmalloc(&fn->dev, sensor->pkt_size, GFP_KERNEL);
+	if (!sensor->data_pkt)
+		return -ENOMEM;
 
 	/*
 	 * Only Data1 (object reports) is consumed when the data registers

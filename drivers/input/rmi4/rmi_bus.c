@@ -358,46 +358,94 @@ const struct bus_type rmi_bus_type = {
 	.name		= "rmi4",
 };
 
-static struct rmi_function_handler *fn_handlers[] = {
-	&rmi_f01_handler,
+static const struct {
+	u8 func;
+	struct rmi_function_handler *handler;
+} fn_handlers[] = {
+	{ 0x01, &rmi_f01_handler },
 #ifdef CONFIG_RMI4_F03
-	&rmi_f03_handler,
+	{ 0x03, &rmi_f03_handler },
+#else
+	{ 0x03, NULL },
 #endif
 #ifdef CONFIG_RMI4_F11
-	&rmi_f11_handler,
+	{ 0x11, &rmi_f11_handler },
+#else
+	{ 0x11, NULL },
 #endif
 #ifdef CONFIG_RMI4_F12
-	&rmi_f12_handler,
+	{ 0x12, &rmi_f12_handler },
+#else
+	{ 0x12, NULL },
 #endif
 #ifdef CONFIG_RMI4_F1A
-	&rmi_f1a_handler,
+	{ 0x1a, &rmi_f1a_handler },
+#else
+	{ 0x1a, NULL },
 #endif
 #ifdef CONFIG_RMI4_F21
-	&rmi_f21_handler,
+	{ 0x21, &rmi_f21_handler },
+#else
+	{ 0x21, NULL },
 #endif
 #ifdef CONFIG_RMI4_F30
-	&rmi_f30_handler,
+	{ 0x30, &rmi_f30_handler },
+#else
+	{ 0x30, NULL },
 #endif
 #ifdef CONFIG_RMI4_F34
-	&rmi_f34_handler,
+	{ 0x34, &rmi_f34_handler },
+#else
+	{ 0x34, NULL },
 #endif
 #ifdef CONFIG_RMI4_F3A
-	&rmi_f3a_handler,
+	{ 0x3a, &rmi_f3a_handler },
+#else
+	{ 0x3a, NULL },
 #endif
 #ifdef CONFIG_RMI4_F54
-	&rmi_f54_handler,
+	{ 0x54, &rmi_f54_handler },
+#else
+	{ 0x54, NULL },
 #endif
 #ifdef CONFIG_RMI4_F55
-	&rmi_f55_handler,
+	{ 0x55, &rmi_f55_handler },
+#else
+	{ 0x55, NULL },
 #endif
 };
+
+static int rmi_match_func_drv(struct device_driver *drv, void *data)
+{
+	u8 func = *(u8 *)data;
+
+	if (rmi_is_physical_driver(drv))
+		return 0;
+
+	return to_rmi_function_handler(drv)->func == func;
+}
+
+bool rmi_is_known_function(u8 func)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(fn_handlers); i++) {
+		if (fn_handlers[i].func == func)
+			return true;
+	}
+
+	return bus_for_each_drv(&rmi_bus_type, NULL, &func,
+				rmi_match_func_drv) != 0;
+}
 
 static void __rmi_unregister_function_handlers(int start_idx)
 {
 	int i;
 
-	for (i = start_idx; i >= 0; i--)
-		rmi_unregister_function_handler(fn_handlers[i]);
+	for (i = start_idx; i >= 0; i--) {
+		if (fn_handlers[i].handler)
+			rmi_unregister_function_handler(fn_handlers[i].handler);
+	}
 }
 
 static void rmi_unregister_function_handlers(void)
@@ -410,11 +458,14 @@ static int rmi_register_function_handlers(void)
 	int ret;
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(fn_handlers); i++)	{
-		ret = rmi_register_function_handler(fn_handlers[i]);
+	for (i = 0; i < ARRAY_SIZE(fn_handlers); i++) {
+		if (!fn_handlers[i].handler)
+			continue;
+
+		ret = rmi_register_function_handler(fn_handlers[i].handler);
 		if (ret) {
 			pr_err("%s: error registering the RMI F%02x handler: %d\n",
-				__func__, fn_handlers[i]->func, ret);
+				__func__, fn_handlers[i].func, ret);
 			goto err_unregister_function_handlers;
 		}
 	}
