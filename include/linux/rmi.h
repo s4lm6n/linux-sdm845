@@ -333,10 +333,13 @@ struct rmi4_attn_data {
 	void *data;
 };
 
+struct rmi_quirk_data;
+
 struct rmi_driver_data {
 	struct list_head function_list;
 
 	struct rmi_device *rmi_dev;
+	const struct rmi_quirk_data *quirks;
 
 	struct rmi_function *f01_container;
 	struct rmi_function *f34_container;
@@ -349,6 +352,7 @@ struct rmi_driver_data {
 	unsigned long *fn_irq_bits;
 	unsigned long *current_irq_mask;
 	unsigned long *new_irq_mask;
+	u8 *irq_read_buf;
 	struct mutex irq_mutex;
 	struct input_dev *input;
 

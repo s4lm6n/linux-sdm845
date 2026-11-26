@@ -358,6 +358,22 @@ const struct bus_type rmi_bus_type = {
 	.name		= "rmi4",
 };
 
+static int rmi_match_func_drv(struct device_driver *drv, void *data)
+{
+	u8 func = *(u8 *)data;
+
+	if (rmi_is_physical_driver(drv))
+		return 0;
+
+	return to_rmi_function_handler(drv)->func == func;
+}
+
+bool rmi_has_function_handler(u8 func)
+{
+	return bus_for_each_drv(&rmi_bus_type, NULL, &func,
+				rmi_match_func_drv) != 0;
+}
+
 static struct rmi_function_handler *fn_handlers[] = {
 	&rmi_f01_handler,
 #ifdef CONFIG_RMI4_F03
