@@ -134,6 +134,34 @@ struct f01_data {
 	unsigned int num_of_irq_regs;
 };
 
+static int rmi_f01_reread_product_id(struct rmi_device *rmi_dev,
+				     u16 query_base_addr,
+				     struct f01_basic_properties *props)
+{
+	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+	int ret;
+
+	if (!rmi_has_quirk(data, RMI_QUIRK_F01_PRODUCT_ID_REREAD) ||
+	    isprint(props->product_id[0]))
+		return 0;
+
+	/*
+	 * Some reduced-protocol controllers return non-printable product ID
+	 * bytes in the initial block query read, but return valid ASCII when
+	 * read directly from query_base_addr + 11.
+	 */
+	ret = rmi_read_block(rmi_dev, query_base_addr + 11,
+			     props->product_id, RMI_PRODUCT_ID_LENGTH);
+	if (ret) {
+		dev_err(&rmi_dev->dev,
+			"Failed to re-read product ID: %d\n", ret);
+		return ret;
+	}
+
+	props->product_id[RMI_PRODUCT_ID_LENGTH] = '\0';
+	return 0;
+}
+
 static int rmi_f01_read_properties(struct rmi_device *rmi_dev,
 				   u16 query_base_addr,
 				   struct f01_basic_properties *props)
@@ -179,6 +207,10 @@ static int rmi_f01_read_properties(struct rmi_device *rmi_dev,
 	memcpy(props->product_id, &queries[11],
 		RMI_PRODUCT_ID_LENGTH);
 	props->product_id[RMI_PRODUCT_ID_LENGTH] = '\0';
+
+	ret = rmi_f01_reread_product_id(rmi_dev, query_base_addr, props);
+	if (ret)
+		return ret;
 
 	props->productinfo =
 			((queries[2] & RMI_F01_QRY2_PRODINFO_MASK) << 7) |

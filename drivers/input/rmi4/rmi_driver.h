@@ -35,6 +35,29 @@
 #define PDT_END_SCAN_LOCATION	0x0005
 #define RMI4_END_OF_PDT(id) ((id) == 0x00 || (id) == 0xff)
 
+#define RMI_QUIRK_PDT_FILTER		BIT(0)
+#define RMI_QUIRK_ALIGNED_IRQ_READ	BIT(1)
+#define RMI_QUIRK_F12_HARDCODED_DESC	BIT(2)
+#define RMI_QUIRK_F01_PRODUCT_ID_REREAD	BIT(3)
+
+struct rmi_pdt_fallback_entry {
+	u8 function_number;
+	u8 function_version;
+	u8 interrupt_source_count;
+};
+
+struct rmi_quirk_data {
+	unsigned long flags;
+	const struct rmi_pdt_fallback_entry *pdt_fallback;
+	size_t num_pdt_fallback;
+};
+
+static inline bool rmi_has_quirk(const struct rmi_driver_data *data,
+				 unsigned long quirk)
+{
+	return data->quirks && (data->quirks->flags & quirk);
+}
+
 struct pdt_entry {
 	u16 page_start;
 	u8 query_base_addr;
@@ -84,6 +107,7 @@ bool rmi_register_desc_has_subpacket(const struct rmi_register_desc_item *item,
 			u8 subpacket);
 
 bool rmi_is_physical_driver(const struct device_driver *);
+bool rmi_is_known_function(u8 func);
 int rmi_register_physical_driver(void);
 void rmi_unregister_physical_driver(void);
 void rmi_free_function_list(struct rmi_device *rmi_dev);
