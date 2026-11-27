@@ -300,6 +300,16 @@
 		enable-active-high;
 		gpio = <&pm8998_gpios 9 GPIO_ACTIVE_HIGH>;
 	};
+
+	cam0_vaf: reg-cam0-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0_vaf";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		startup-delay-us = <100>;
+		enable-active-high;
+		gpio = <&tlmm 26 GPIO_ACTIVE_HIGH>;
+	};
 };
 
 &adsp_pas {
@@ -441,6 +451,14 @@
 &cci_i2c0 {
 	status = "okay";
 
+	cam0_vcm: camera-lens@c {
+		compatible = "asahi-kasei,ak7374";
+		reg = <0x0c>;
+
+		vdd-supply = <&cam0_vaf>;
+		vio-supply = <&vreg_s4a_1p8>;
+	};
+
 	camera@10 {
 		compatible = "sony,imx363";
 		reg = <0x10>;
@@ -458,6 +476,8 @@
 		vif-supply = <&cam_iovdd>;
 		vana-supply = <&cam0_avdd>;
 		vdig-supply = <&cam0_dvdd>;
+
+		lens-focus = <&cam0_vcm>;
 
 		orientation = <1>;
 		rotation = <270>;
