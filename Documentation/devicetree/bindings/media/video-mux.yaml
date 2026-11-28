@@ -33,7 +33,7 @@ properties:
 
     patternProperties:
       '^port@':
-        $ref: /schemas/graph.yaml#/properties/port
+        $ref: '#/$defs/mux-port'
 
     required:
       - port@0
@@ -42,7 +42,7 @@ properties:
 
 patternProperties:
   '^port@':
-    $ref: /schemas/graph.yaml#/properties/port
+    $ref: '#/$defs/mux-port'
     description:
       At least three port nodes containing endpoints connecting to the source
       and sink devices according to of_graph bindings. The last port is the
@@ -61,6 +61,16 @@ oneOf:
       - port@2
 
 additionalProperties: false
+
+$defs:
+  mux-port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    unevaluatedProperties: false
+
+    patternProperties:
+      '^endpoint(@[0-9a-f]+)?$':
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
 
 examples:
   - |
