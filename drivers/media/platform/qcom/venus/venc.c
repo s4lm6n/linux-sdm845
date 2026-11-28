@@ -221,6 +221,16 @@ venc_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 	sizeimage = venus_helper_get_framesz(pixmp->pixelformat,
 					     pixmp->width,
 					     pixmp->height);
+	/*
+	 * The firmware never returns a bitstream buffer smaller than the
+	 * macroblock aligned luma plane: on SDM845 a 1920x1080 session with
+	 * 2076672 byte capture buffers consumes three frames and then stalls
+	 * until the session is aborted, while 1920 * 1088 bytes work.
+	 */
+	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+		sizeimage = max(sizeimage,
+				ALIGN(ALIGN(pixmp->width, 16) *
+				      ALIGN(pixmp->height, 16), SZ_4K));
 	pfmt[0].sizeimage = max(ALIGN(pfmt[0].sizeimage, SZ_4K), sizeimage);
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
