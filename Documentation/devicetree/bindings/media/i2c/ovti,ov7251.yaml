@@ -77,7 +77,10 @@ required:
   - vdda-supply
   - port
 
-additionalProperties: false
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
+unevaluatedProperties: false
 
 examples:
   - |
