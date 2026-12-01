@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2020, The Linux Foundation. All rights reserved.
 
+#include <linux/cleanup.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of_irq.h>
@@ -69,6 +70,7 @@
 #define IBB_ENABLE_TIME			(LABIBB_OFF_ON_DELAY * 10)
 #define LABIBB_POLL_ENABLED_TIME	1000
 #define OCP_RECOVERY_INTERVAL_MS	500
+#define OCP_REARM_TIMEOUT_US		20000
 #define SC_RECOVERY_INTERVAL_MS		250
 #define LABIBB_MAX_OCP_COUNT		4
 #define LABIBB_MAX_SC_COUNT		3
@@ -101,7 +103,12 @@ struct labibb_regulator {
 	bool				ocp_requested;
 	bool				ocp_irq_done;
 	bool				shutting_down;
-	/* serialises the over-current request between set_ocp() and probe */
+	/* OCP IRQ disabled because the regulator is off, see the enable op */
+	bool				ocp_irq_parked;
+	/*
+	 * serialises the over-current request between set_ocp() and probe,
+	 * and ocp_irq_parked between the OCP ISR, its worker and enable
+	 */
 	struct mutex			ocp_lock;
 };
 
@@ -193,6 +200,19 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 			    ocp_recovery_work.work);
 	ops = vreg->rdev->desc->ops;
 
+	guard(mutex)(&vreg->ocp_lock);
+
+	/*
+	 * VREG_OK is never set while the regulator is off, so there is
+	 * nothing to check. Keep the IRQ disabled: it is re-armed when the
+	 * regulator is enabled again.
+	 */
+	if (!ops->is_enabled(vreg->rdev)) {
+		vreg->ocp_irq_count = 0;
+		vreg->ocp_irq_parked = true;
+		return;
+	}
+
 	if (vreg->ocp_irq_count >= LABIBB_MAX_OCP_COUNT) {
 		/*
 		 * If we tried to disable the regulator multiple times but
@@ -212,7 +232,9 @@ static void qcom_labibb_ocp_recovery_worker(struct work_struct *work)
 			vreg->fatal_count++;
 			goto reschedule;
 		}
-		enable_irq(vreg->ocp_irq);
+		/* Off now: leave the IRQ disabled until the next enable */
+		vreg->ocp_irq_count = 0;
+		vreg->ocp_irq_parked = true;
 		vreg->fatal_count = 0;
 		return;
 	}
@@ -265,9 +287,19 @@ static irqreturn_t qcom_labibb_ocp_isr(int irq, void *chip)
 	const struct regulator_ops *ops = vreg->rdev->desc->ops;
 	int ret;
 
-	/* If the regulator is not enabled, this is a fake event */
-	if (!ops->is_enabled(vreg->rdev))
-		return IRQ_HANDLED;
+	/*
+	 * If the regulator is not enabled, this is a fake event: VREG_OK is
+	 * low simply because the output is off. The interrupt is level
+	 * triggered on that, so it would fire again as soon as it is
+	 * unmasked. Disable it until the regulator is enabled again.
+	 */
+	scoped_guard(mutex, &vreg->ocp_lock) {
+		if (!ops->is_enabled(vreg->rdev)) {
+			disable_irq_nosync(irq);
+			vreg->ocp_irq_parked = true;
+			return IRQ_HANDLED;
+		}
+	}
 
 	/* If we tried to recover for too many times it's not getting better */
 	if (vreg->ocp_irq_count > LABIBB_MAX_OCP_COUNT)
@@ -443,6 +475,44 @@ static int qcom_labibb_setup_ocp_irq(struct labibb_regulator *vreg)
 		qcom_labibb_ocp_hw_disable(vreg->rdev);
 
 	return ret;
+}
+
+static int qcom_labibb_enable(struct regulator_dev *rdev)
+{
+	struct labibb_regulator *vreg = rdev_get_drvdata(rdev);
+	unsigned int val;
+	int ret;
+
+	if (vreg->ocp_irq <= 0)
+		return regulator_enable_regmap(rdev);
+
+	guard(mutex)(&vreg->ocp_lock);
+
+	ret = regulator_enable_regmap(rdev);
+	/* nothing to re-arm, or the IRQ is not requested (any more) */
+	if (ret || !vreg->ocp_irq_parked || !vreg->ocp_irq_done ||
+	    vreg->shutting_down)
+		return ret;
+
+	/*
+	 * Re-arm OCP once the output is in regulation, otherwise the
+	 * soft-start ramp is reported as an over-current event.
+	 */
+	ret = regmap_read_poll_timeout(rdev->regmap,
+				       vreg->base + REG_LABIBB_STATUS1, val,
+				       val & LABIBB_STATUS1_VREG_OK_BIT,
+				       200, OCP_REARM_TIMEOUT_US);
+	if (ret)
+		dev_warn(vreg->dev, "VREG_OK not set after enable\n");
+
+	ret = qcom_labibb_ocp_hw_enable(rdev);
+	if (ret)
+		return ret;
+
+	vreg->ocp_irq_parked = false;
+	enable_irq(vreg->ocp_irq);
+
+	return 0;
 }
 
 static int qcom_labibb_set_ocp(struct regulator_dev *rdev, int lim,
@@ -815,7 +885,7 @@ static int qcom_labibb_of_parse_cb(struct device_node *np,
 }
 
 static const struct regulator_ops qcom_labibb_ops = {
-	.enable			= regulator_enable_regmap,
+	.enable			= qcom_labibb_enable,
 	.disable		= regulator_disable_regmap,
 	.is_enabled		= regulator_is_enabled_regmap,
 	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
