@@ -17,6 +17,8 @@
 
 #include <linux/unaligned.h>
 
+#include <drm/drm_panel.h>
+
 #define NVT_TS_TOUCH_START		0x00
 #define NVT_TS_TOUCH_SIZE		6
 
@@ -57,6 +59,13 @@ struct nvt_ts_data {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data regulators[2];
 	struct touchscreen_properties prop;
+	struct drm_panel_follower panel_follower;
+	bool is_panel_follower;
+	/* The following are protected by input->mutex */
+	bool panel_prepared;
+	bool opened;
+	bool suspended;
+	bool powered;
 	int max_touches;
 	u8 buf[NVT_TS_TOUCH_SIZE * NVT_TS_MAX_TOUCHES];
 };
@@ -140,9 +149,8 @@ static irqreturn_t nvt_ts_irq(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int nvt_ts_start(struct input_dev *dev)
+static int nvt_ts_power_on(struct nvt_ts_data *data)
 {
-	struct nvt_ts_data *data = input_get_drvdata(dev);
 	int error;
 
 	error = regulator_bulk_enable(ARRAY_SIZE(data->regulators), data->regulators);
@@ -153,17 +161,59 @@ static int nvt_ts_start(struct input_dev *dev)
 
 	enable_irq(data->client->irq);
 	gpiod_set_value_cansleep(data->reset_gpio, 0);
+	data->powered = true;
 
 	return 0;
+}
+
+static void nvt_ts_power_off(struct nvt_ts_data *data)
+{
+	disable_irq(data->client->irq);
+	gpiod_set_value_cansleep(data->reset_gpio, 1);
+	regulator_bulk_disable(ARRAY_SIZE(data->regulators), data->regulators);
+	data->powered = false;
+}
+
+/*
+ * Power the controller only while the input device is open, the system is
+ * not suspended and, when following a panel, the panel is prepared: the
+ * touch controller shares its supply with the display panel and cannot work
+ * without it. Called with input->mutex held.
+ */
+static int nvt_ts_update_power(struct nvt_ts_data *data)
+{
+	bool want = data->opened && !data->suspended &&
+		    (!data->is_panel_follower || data->panel_prepared);
+
+	if (want == data->powered)
+		return 0;
+
+	if (want)
+		return nvt_ts_power_on(data);
+
+	nvt_ts_power_off(data);
+	return 0;
+}
+
+static int nvt_ts_start(struct input_dev *dev)
+{
+	struct nvt_ts_data *data = input_get_drvdata(dev);
+	int error;
+
+	data->opened = true;
+	error = nvt_ts_update_power(data);
+	if (error)
+		data->opened = false;
+
+	return error;
 }
 
 static void nvt_ts_stop(struct input_dev *dev)
 {
 	struct nvt_ts_data *data = input_get_drvdata(dev);
 
-	disable_irq(data->client->irq);
-	gpiod_set_value_cansleep(data->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(data->regulators), data->regulators);
+	data->opened = false;
+	nvt_ts_update_power(data);
 }
 
 static int nvt_ts_suspend(struct device *dev)
@@ -172,10 +222,8 @@ static int nvt_ts_suspend(struct device *dev)
 
 	guard(mutex)(&data->input->mutex);
 
-	if (input_device_enabled(data->input))
-		nvt_ts_stop(data->input);
-
-	return 0;
+	data->suspended = true;
+	return nvt_ts_update_power(data);
 }
 
 static int nvt_ts_resume(struct device *dev)
@@ -184,13 +232,38 @@ static int nvt_ts_resume(struct device *dev)
 
 	guard(mutex)(&data->input->mutex);
 
-	if (input_device_enabled(data->input))
-		nvt_ts_start(data->input);
-
-	return 0;
+	data->suspended = false;
+	return nvt_ts_update_power(data);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(nvt_ts_pm_ops, nvt_ts_suspend, nvt_ts_resume);
+
+static int nvt_ts_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data,
+						panel_follower);
+
+	guard(mutex)(&data->input->mutex);
+
+	data->panel_prepared = true;
+	return nvt_ts_update_power(data);
+}
+
+static int nvt_ts_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *data = container_of(follower, struct nvt_ts_data,
+						panel_follower);
+
+	guard(mutex)(&data->input->mutex);
+
+	data->panel_prepared = false;
+	return nvt_ts_update_power(data);
+}
+
+static const struct drm_panel_follower_funcs nvt_ts_panel_follower_funcs = {
+	.panel_prepared = nvt_ts_panel_prepared,
+	.panel_unpreparing = nvt_ts_panel_unpreparing,
+};
 
 static int nvt_ts_probe(struct i2c_client *client)
 {
@@ -299,6 +372,20 @@ static int nvt_ts_probe(struct i2c_client *client)
 	if (error) {
 		dev_err(dev, "failed to request irq: %d\n", error);
 		return error;
+	}
+
+	/*
+	 * On touch and display driver integrated (TDDI) chips the controller
+	 * is powered from the panel supplies: only power it while the panel
+	 * is prepared.
+	 */
+	if (drm_is_panel_follower(dev)) {
+		data->is_panel_follower = true;
+		data->panel_follower.funcs = &nvt_ts_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(dev, &data->panel_follower);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "failed to add panel follower\n");
 	}
 
 	error = input_register_device(input);
