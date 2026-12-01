@@ -2560,8 +2560,6 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-	int ret;
-
 
 	mutex_lock(&msm_host->dev_mutex);
 	if (!msm_host->power_on) {
@@ -2569,11 +2567,11 @@ int msm_dsi_host_power_off(struct mipi_dsi_host *host)
 		goto unlock_ret;
 	}
 
-	/* Ensure clocks are enabled before register access */
-	ret = pm_runtime_get_sync(&msm_host->pdev->dev);
-	if (ret < 0)
-		pm_runtime_put_noidle(&msm_host->pdev->dev);
-
+	/*
+	 * No pm_runtime_get here: the reference taken by
+	 * msm_dsi_host_power_on() keeps the bus clocks on until the
+	 * pm_runtime_put() below.
+	 */
 	dsi_ctrl_disable(msm_host);
 
 	pinctrl_pm_select_sleep_state(&msm_host->pdev->dev);
