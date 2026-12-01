@@ -1277,16 +1277,6 @@
 };
 
 &usb_1 {
-	status = "okay";
-
-	/*
-	 * disable USB3 clock requirement as the device only supports
-	 * USB2.
-	 */
-	qcom,select-utmi-as-pipe-clk;
-};
-
-&usb_1_dwc3 {
 	/*
 	 * The USB-C role is managed by the pmi8998 Type-C port controller
 	 * via usb-role-switch.
@@ -1300,6 +1290,14 @@
 	/* Remove USB3 phy as it's unused on this device. */
 	phys = <&usb_1_hsphy>;
 	phy-names = "usb2-phy";
+
+	/*
+	 * disable USB3 clock requirement as the device only supports
+	 * USB2.
+	 */
+	qcom,select-utmi-as-pipe-clk;
+
+	status = "okay";
 };
 
 &usb_1_dwc3_hs {
