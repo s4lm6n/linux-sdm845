@@ -10883,6 +10883,20 @@ int ufshcd_system_suspend(struct device *dev)
 		goto out;
 
 	ret = ufshcd_suspend(hba);
+	if (ret)
+		goto out;
+
+	/*
+	 * Runtime suspend drops the performance state vote of the OPP's
+	 * required power domain through genpd, but system suspend does not.
+	 * Drop it here, or the domain stays at the last OPP's level while
+	 * the system sleeps.
+	 */
+	if (hba->use_pm_opp) {
+		ret = dev_pm_opp_set_rate(dev, 0);
+		if (ret)
+			ufshcd_resume(hba);
+	}
 out:
 	trace_ufshcd_system_suspend(hba, ret,
 		ktime_to_us(ktime_sub(ktime_get(), start)),
@@ -10908,6 +10922,15 @@ int ufshcd_system_resume(struct device *dev)
 
 	if (pm_runtime_suspended(hba->dev))
 		goto out;
+
+	/* Restore the OPP dropped by ufshcd_system_suspend() */
+	if (hba->use_pm_opp) {
+		ret = ufshcd_opp_set_rate(hba,
+				ufshcd_is_clkscaling_supported(hba) ?
+				hba->clk_scaling.target_freq : ULONG_MAX);
+		if (ret)
+			goto out;
+	}
 
 	ret = ufshcd_resume(hba);
 
