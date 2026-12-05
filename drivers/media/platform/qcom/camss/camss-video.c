@@ -249,6 +249,34 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	return ret;
 }
 
+/*
+ * Stop the subdevices between the video node and @failed, which were
+ * started before @failed refused to start.
+ */
+static void video_stop_subdevs(struct camss_video *video,
+			       struct media_entity *failed)
+{
+	struct media_entity *entity = &video->vdev.entity;
+	struct media_pad *pad;
+
+	while (1) {
+		pad = &entity->pads[0];
+		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+			break;
+
+		pad = media_pad_remote_pad_first(pad);
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+			break;
+
+		entity = pad->entity;
+		if (entity == failed)
+			break;
+
+		v4l2_subdev_call(media_entity_to_v4l2_subdev(entity), video,
+				 s_stream, 0);
+	}
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
@@ -283,11 +311,13 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
-			goto error;
+			goto error_stop_subdevs;
 	}
 
 	return 0;
 
+error_stop_subdevs:
+	video_stop_subdevs(video, entity);
 error:
 	video_device_pipeline_stop(vdev);
 
