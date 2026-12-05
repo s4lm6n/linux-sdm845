@@ -538,13 +538,12 @@ enum {
 	IMX376_LINK_FREQ_1000MBPS,
 };
 
-static u64 link_freq_to_pixel_rate(u64 f, const struct imx376_link_cfg *link_cfg)
-{
-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
-	do_div(f, 10);
-
-	return f;
-}
+/*
+ * Pixel array rate, set by the VT PLL in the mode registers, not by the
+ * link: 24 MHz / 3 * 250 = 2000 MHz VT PLL, / (5 * 2) * 4 = 800 Mpix/s;
+ * measured: the 2592x1940 mode, 5624 x 4736, runs at 30.09 fps.
+ */
+#define IMX376_PIXEL_RATE		800000000ULL
 
 static const s64 link_freq_menu_items_24[] = {
 	500000000ULL,
@@ -843,15 +842,12 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx376 *imx376 = to_imx376(sd);
-	const struct imx376_link_freq_config *link_freq_cfgs;
-	const struct imx376_link_cfg *link_cfg;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx376_mode *mode;
 	s32 vblank_def;
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
-	s64 link_freq;
 
 	mutex_lock(&imx376->mutex);
 
@@ -868,12 +864,7 @@ static int imx376_set_pad_format(struct v4l2_subdev *sd,
 		imx376->cur_mode = mode;
 		__v4l2_ctrl_s_ctrl(imx376->link_freq, mode->link_freq_index);
 
-		link_freq = imx376->link_freq_menu_items[mode->link_freq_index];
-		link_freq_cfgs =
-			&imx376->link_freq_configs[mode->link_freq_index];
-
-		link_cfg = &link_freq_cfgs->link_cfg[imx376->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = IMX376_PIXEL_RATE;
 		__v4l2_ctrl_modify_range(imx376->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
@@ -1154,10 +1145,8 @@ static const struct v4l2_subdev_internal_ops imx376_internal_ops = {
 static int imx376_init_controls(struct imx376 *imx376)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx376->sd);
-	const struct imx376_link_freq_config *link_freq_cfgs;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	const struct imx376_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
 	s64 pixel_rate;
@@ -1190,10 +1179,7 @@ static int imx376_init_controls(struct imx376 *imx376)
 	if (imx376->vflip)
 		imx376->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
-	link_freq_cfgs = &imx376->link_freq_configs[0];
-	link_cfg = link_freq_cfgs[imx376->lane_mode_idx].link_cfg;
-	pixel_rate = link_freq_to_pixel_rate(imx376->link_freq_menu_items[0],
-					     link_cfg);
+	pixel_rate = IMX376_PIXEL_RATE;
 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
 
 	/* By default, PIXEL_RATE is read only */
