@@ -9,6 +9,8 @@
 #include <linux/of.h>
 #include <linux/delay.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
+#include <drm/drm_panel.h>
 #include "rmi_driver.h"
 
 #define BUFFER_SIZE_INCREMENT 32
@@ -27,6 +29,12 @@
  *
  * @supplies: Array of voltage regulators
  * @startup_delay: Milliseconds to pause after powering up the regulators
+ *
+ * @power_mutex: Serialises powering the sensor up and down
+ * @powered_off: The sensor is suspended and its regulators are off
+ * @panel_on: The panel this sensor follows is prepared
+ * @panel_follower: Follows the power state of the panel in "panel"
+ * @panel_follower_work: Powers the sensor up after the panel came up
  */
 struct rmi_i2c_xport {
 	struct rmi_transport_dev xport;
@@ -40,6 +48,12 @@ struct rmi_i2c_xport {
 
 	struct regulator_bulk_data supplies[2];
 	u32 startup_delay;
+
+	struct mutex power_mutex;
+	bool powered_off;
+	bool panel_on;
+	struct drm_panel_follower panel_follower;
+	struct work_struct panel_follower_work;
 };
 
 #define RMI_PAGE_SELECT_REGISTER 0xff
@@ -187,8 +201,108 @@ static void rmi_i2c_regulator_bulk_disable(void *data)
 {
 	struct rmi_i2c_xport *rmi_i2c = data;
 
+	/* Already off if the sensor was suspended when unbinding */
+	if (!rmi_i2c->powered_off)
+		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+				       rmi_i2c->supplies);
+}
+
+static void rmi_i2c_power_off(struct rmi_i2c_xport *rmi_i2c, bool enable_wake)
+{
+	int ret;
+
+	guard(mutex)(&rmi_i2c->power_mutex);
+
+	if (rmi_i2c->powered_off)
+		return;
+
+	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, enable_wake);
+	if (ret)
+		dev_warn(&rmi_i2c->client->dev,
+			 "Failed to suspend device: %d\n", ret);
+
 	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
 			       rmi_i2c->supplies);
+	rmi_i2c->powered_off = true;
+}
+
+static int rmi_i2c_power_on(struct rmi_i2c_xport *rmi_i2c, bool clear_wake)
+{
+	int ret;
+
+	guard(mutex)(&rmi_i2c->power_mutex);
+
+	if (!rmi_i2c->powered_off)
+		return 0;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+				    rmi_i2c->supplies);
+	if (ret)
+		return ret;
+
+	rmi_i2c->powered_off = false;
+
+	msleep(rmi_i2c->startup_delay);
+
+	/*
+	 * With the supplies off the sensor lost the configuration the
+	 * functions wrote at probe; write it again, as rmi_smbus does.
+	 */
+	ret = rmi_reset(rmi_i2c->xport.rmi_dev);
+	if (ret)
+		dev_warn(&rmi_i2c->client->dev,
+			 "Failed to reconfigure device: %d\n", ret);
+
+	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, clear_wake);
+	if (ret)
+		dev_warn(&rmi_i2c->client->dev,
+			 "Failed to resume device: %d\n", ret);
+
+	return ret;
+}
+
+static void rmi_i2c_panel_follower_work(struct work_struct *work)
+{
+	struct rmi_i2c_xport *rmi_i2c =
+		container_of(work, struct rmi_i2c_xport, panel_follower_work);
+
+	rmi_i2c_power_on(rmi_i2c, false);
+}
+
+static int rmi_i2c_panel_prepared(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c =
+		container_of(follower, struct rmi_i2c_xport, panel_follower);
+
+	WRITE_ONCE(rmi_i2c->panel_on, true);
+	/* Don't hold up the panel for the sensor's startup delay */
+	schedule_work(&rmi_i2c->panel_follower_work);
+
+	return 0;
+}
+
+static int rmi_i2c_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct rmi_i2c_xport *rmi_i2c =
+		container_of(follower, struct rmi_i2c_xport, panel_follower);
+
+	WRITE_ONCE(rmi_i2c->panel_on, false);
+	cancel_work_sync(&rmi_i2c->panel_follower_work);
+	rmi_i2c_power_off(rmi_i2c, false);
+
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs rmi_i2c_panel_follower_funcs = {
+	.panel_prepared = rmi_i2c_panel_prepared,
+	.panel_unpreparing = rmi_i2c_panel_unpreparing,
+};
+
+static void rmi_i2c_cancel_panel_follower_work(void *data)
+{
+	struct rmi_i2c_xport *rmi_i2c = data;
+
+	cancel_work_sync(&rmi_i2c->panel_follower_work);
 }
 
 static void rmi_i2c_unregister_transport(void *data)
@@ -252,6 +366,8 @@ static int rmi_i2c_probe(struct i2c_client *client)
 
 	rmi_i2c->client = client;
 	mutex_init(&rmi_i2c->page_mutex);
+	mutex_init(&rmi_i2c->power_mutex);
+	INIT_WORK(&rmi_i2c->panel_follower_work, rmi_i2c_panel_follower_work);
 
 	rmi_i2c->xport.dev = &client->dev;
 	rmi_i2c->xport.proto_name = "i2c";
@@ -283,6 +399,24 @@ static int rmi_i2c_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	/*
+	 * A touchscreen with a "panel" phandle is powered down while the
+	 * panel is off: it is of no use without a picture under it.
+	 */
+	if (drm_is_panel_follower(&client->dev)) {
+		error = devm_add_action_or_reset(&client->dev,
+				rmi_i2c_cancel_panel_follower_work, rmi_i2c);
+		if (error)
+			return error;
+
+		WRITE_ONCE(rmi_i2c->panel_on, true);
+		rmi_i2c->panel_follower.funcs = &rmi_i2c_panel_follower_funcs;
+		error = devm_drm_panel_add_follower(&client->dev,
+						    &rmi_i2c->panel_follower);
+		if (error)
+			return error;
+	}
+
 	return 0;
 }
 
@@ -290,36 +424,22 @@ static int rmi_i2c_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
-	int ret;
 
-	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
-	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
+	rmi_i2c_power_off(rmi_i2c, true);
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
-
-	return ret;
+	return 0;
 }
 
 static int rmi_i2c_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
-	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				    rmi_i2c->supplies);
-	if (ret)
-		return ret;
+	/* With the panel still off, its prepare powers the sensor up */
+	if (drm_is_panel_follower(dev) && !READ_ONCE(rmi_i2c->panel_on))
+		return 0;
 
-	msleep(rmi_i2c->startup_delay);
-
-	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
-	if (ret)
-		dev_warn(dev, "Failed to resume device: %d\n", ret);
-
-	return ret;
+	return rmi_i2c_power_on(rmi_i2c, true);
 }
 
 static int rmi_i2c_runtime_suspend(struct device *dev)
