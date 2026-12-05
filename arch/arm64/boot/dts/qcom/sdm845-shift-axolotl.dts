@@ -86,8 +86,11 @@
 		compatible = "simple-battery";
 
 		charge-full-design-microamp-hours = <3850000>;
+		charge-term-current-microamp = <200000>;
 		voltage-min-design-microvolt = <3600000>;
 		voltage-max-design-microvolt = <4400000>;
+		operating-range-celsius = <0 50>;
+		alert-celsius = <5 40>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -606,6 +609,14 @@
 
 &pmi8998_charger {
 	monitored-battery = <&battery>;
+
+	status = "okay";
+};
+
+&pmi8998_fg {
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8998_charger>;
+	qcom,battery-thermal-coefficients = [9d 50 ff];
 
 	status = "okay";
 };

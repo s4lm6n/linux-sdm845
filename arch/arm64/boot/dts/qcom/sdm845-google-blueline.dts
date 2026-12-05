@@ -11,6 +11,7 @@
 
 &battery {
 	charge-full-design-microamp-hours = <2970000>;
+	charge-term-current-microamp = <145000>;
 	voltage-min-design-microvolt = <3600000>;
 	voltage-max-design-microvolt = <4400000>;
 };

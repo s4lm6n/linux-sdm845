@@ -35,6 +35,9 @@
 
 	battery: battery {
 		compatible = "simple-battery";
+
+		operating-range-celsius = <0 55>;
+		alert-celsius = <0 55>;
 	};
 
 	chosen {
@@ -623,6 +626,15 @@
 		flash-max-timeout-us = <1280000>;
 		function-enumerator = <1>;
 	};
+};
+
+&pmi8998_fg {
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8998_charger>;
+	qcom,battery-thermal-coefficients = [d8 50 ff];
+	qcom,ibatt-sensing-source = "batfet-smb";
+
+	status = "okay";
 };
 
 &pmi8998_vbus {

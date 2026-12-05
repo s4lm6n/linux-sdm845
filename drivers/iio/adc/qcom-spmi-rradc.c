@@ -10,8 +10,10 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
+#include <linux/lockdep.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -239,8 +241,9 @@ struct rradc_chip {
 	struct device *dev;
 	const struct qcom_spmi_pmic *pmic;
 	/*
-	 * Lock held while doing channel conversion
-	 * involving multiple register read/writes
+	 * Lock held while doing channel conversion (involving multiple
+	 * register read/writes) and post-processing using per-conversion
+	 * state such as batt_id_data.
 	 */
 	struct mutex conversion_lock;
 	struct regmap *regmap;
@@ -344,10 +347,12 @@ static int rradc_post_process_batt_id(struct rradc_chip *chip, u16 adc_code,
 	uint32_t current_value;
 	int64_t r_id;
 
+	lockdep_assert_held(&chip->conversion_lock);
+
 	current_value = chip->batt_id_data;
-	r_id = ((int64_t)adc_code * RR_ADC_FS_VOLTAGE_MV);
-	r_id = div64_s64(r_id, (RR_ADC_CHAN_MSB * current_value));
-	*result_ohms = (int)(r_id * MILLI);
+	r_id = (int64_t)adc_code * RR_ADC_FS_VOLTAGE_MV * MILLI;
+	r_id = div64_s64(r_id, (int64_t)RR_ADC_CHAN_MSB * current_value);
+	*result_ohms = (int)r_id;
 
 	return 0;
 }
@@ -515,7 +520,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	int ret;
 	__le16 buf[3];
 
-	mutex_lock(&chip->conversion_lock);
+	lockdep_assert_held(&chip->conversion_lock);
 
 	switch (chan_address) {
 	case RR_ADC_BATT_ID:
@@ -523,7 +528,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev, "Battery ID conversion failed:%d\n",
 				ret);
-			goto unlock_out;
+			return ret;
 		}
 		break;
 
@@ -533,7 +538,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev,
 				"Error reading in continuous mode:%d\n", ret);
-			goto unlock_out;
+			return ret;
 		}
 		break;
 	default:
@@ -545,8 +550,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 			 */
 			dev_dbg(chip->dev, "channel '%s' is not ready\n",
 				iio_chan->extend_name);
-			ret = -ENODATA;
-			goto unlock_out;
+			return -ENODATA;
 		}
 		break;
 	}
@@ -554,7 +558,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	ret = rradc_read(chip, chan->lsb, buf, chan->size);
 	if (ret) {
 		dev_err(chip->dev, "read data failed\n");
-		goto unlock_out;
+		return ret;
 	}
 
 	/*
@@ -569,8 +573,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (!batt_id_150 && !batt_id_15 && !batt_id_5) {
 			dev_err(chip->dev,
 				"Invalid batt_id values with all zeros\n");
-			ret = -EINVAL;
-			goto unlock_out;
+			return -EINVAL;
 		}
 
 		if (batt_id_150 <= RR_ADC_BATT_ID_RANGE) {
@@ -591,10 +594,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		*data = le16_to_cpu(buf[0]);
 	}
 
-unlock_out:
-	mutex_unlock(&chip->conversion_lock);
-
-	return ret;
+	return 0;
 }
 
 static int rradc_read_scale(struct rradc_chip *chip, int chan_address, int *val,
@@ -744,7 +744,9 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_OFFSET:
 		return rradc_read_offset(chip, chan_spec->address, val);
 	case IIO_CHAN_INFO_RAW:
+		mutex_lock(&chip->conversion_lock);
 		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
+		mutex_unlock(&chip->conversion_lock);
 		if (ret < 0)
 			return ret;
 
@@ -754,11 +756,15 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		chan = &rradc_chans[chan_spec->address];
 		if (!chan->scale_fn)
 			return -EINVAL;
+
+		mutex_lock(&chip->conversion_lock);
 		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
+		if (ret >= 0)
+			ret = chan->scale_fn(chip, adc_code, val);
+		mutex_unlock(&chip->conversion_lock);
 		if (ret < 0)
 			return ret;
 
-		*val = chan->scale_fn(chip, adc_code, val);
 		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
@@ -848,7 +854,8 @@ static const struct rradc_channel rradc_chans[RR_ADC_CHAN_MAX] = {
 static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 	{
 		.type = IIO_RESISTANCE,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
 		.address = RR_ADC_BATT_ID,
 		.channel = 0,
 		.indexed = 1,

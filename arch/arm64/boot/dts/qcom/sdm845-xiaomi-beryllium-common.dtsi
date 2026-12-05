@@ -143,8 +143,11 @@
 		compatible = "simple-battery";
 
 		charge-full-design-microamp-hours = <4000000>;
+		charge-term-current-microamp = <200000>;
 		voltage-min-design-microvolt = <3400000>;
 		voltage-max-design-microvolt = <4400000>;
+		operating-range-celsius = <0 60>;
+		alert-celsius = <15 45>;
 	};
 
 	vreg_s4a_1p8: vreg-s4a-1p8 {
@@ -393,6 +396,14 @@
 
 &pmi8998_charger {
 	monitored-battery = <&battery>;
+
+	status = "okay";
+};
+
+&pmi8998_fg {
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8998_charger>;
+	qcom,ibatt-sensing-source = "batfet-smb";
 
 	status = "okay";
 };
