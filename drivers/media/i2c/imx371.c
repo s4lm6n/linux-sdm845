@@ -409,13 +409,12 @@ enum {
  * bits per pixel being 10, and D-PHY being DDR is assumed by this function, so
  * the value is only the combination of number of lanes and pixel clock divider.
  */
-static u64 link_freq_to_pixel_rate(u64 f, const struct imx371_link_cfg *link_cfg)
-{
-	f *= 2 * link_cfg->lf_to_pix_rate_factor;
-	do_div(f, 10);
-
-	return f;
-}
+/*
+ * Pixel array rate, set by the VT PLL in the mode registers, not by the
+ * link: 24 MHz / 4 * 268 = 1608 MHz VT PLL, / (5 * 2) * 4 = 643.2 Mpix/s;
+ * measured: the 4656x3456 mode, 6032 x 3552, runs at 30.00 fps.
+ */
+#define IMX371_PIXEL_RATE		643200000ULL
 
 static const s64 link_freq_menu_items_24[] = {
 	654000000ULL,
@@ -714,15 +713,12 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_format *fmt)
 {
 	struct imx371 *imx371 = to_imx371(sd);
-	const struct imx371_link_freq_config *link_freq_cfgs;
-	const struct imx371_link_cfg *link_cfg;
 	struct v4l2_mbus_framefmt *framefmt;
 	const struct imx371_mode *mode;
 	s32 vblank_def;
 	s32 vblank_min;
 	s64 h_blank;
 	s64 pixel_rate;
-	s64 link_freq;
 
 	mutex_lock(&imx371->mutex);
 
@@ -739,12 +735,7 @@ static int imx371_set_pad_format(struct v4l2_subdev *sd,
 		imx371->cur_mode = mode;
 		__v4l2_ctrl_s_ctrl(imx371->link_freq, mode->link_freq_index);
 
-		link_freq = imx371->link_freq_menu_items[mode->link_freq_index];
-		link_freq_cfgs =
-			&imx371->link_freq_configs[mode->link_freq_index];
-
-		link_cfg = &link_freq_cfgs->link_cfg[imx371->lane_mode_idx];
-		pixel_rate = link_freq_to_pixel_rate(link_freq, link_cfg);
+		pixel_rate = IMX371_PIXEL_RATE;
 		__v4l2_ctrl_modify_range(imx371->pixel_rate, pixel_rate,
 					 pixel_rate, 1, pixel_rate);
 		/* Update limits and set FPS to default */
@@ -1024,10 +1015,8 @@ static const struct v4l2_subdev_internal_ops imx371_internal_ops = {
 static int imx371_init_controls(struct imx371 *imx371)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx371->sd);
-	const struct imx371_link_freq_config *link_freq_cfgs;
 	struct v4l2_fwnode_device_properties props;
 	struct v4l2_ctrl_handler *ctrl_hdlr;
-	const struct imx371_link_cfg *link_cfg;
 	s64 vblank_def;
 	s64 vblank_min;
 	s64 pixel_rate;
@@ -1060,10 +1049,7 @@ static int imx371_init_controls(struct imx371 *imx371)
 	if (imx371->vflip)
 		imx371->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
-	link_freq_cfgs = &imx371->link_freq_configs[0];
-	link_cfg = link_freq_cfgs[imx371->lane_mode_idx].link_cfg;
-	pixel_rate = link_freq_to_pixel_rate(imx371->link_freq_menu_items[0],
-					     link_cfg);
+	pixel_rate = IMX371_PIXEL_RATE;
 	dev_dbg(&client->dev, "pixel_rate: %lld\n", pixel_rate);
 
 	/* By default, PIXEL_RATE is read only */
