@@ -1344,7 +1344,37 @@ static int imx519_get_selection(struct v4l2_subdev *sd,
 	return -EINVAL;
 }
 
-static int imx519_start_streaming(struct imx519 *imx519)
+static int imx519_power_on(struct device *dev);
+static int imx519_power_off(struct device *dev);
+
+/*
+ * Wait for the frame counter to move away from @count. A sensor that starts
+ * shows its first frame within 50 ms; one that hangs never moves.
+ */
+static int imx519_wait_first_frame(struct imx519 *imx519, u64 count)
+{
+	u64 lines = imx519->mode->height + imx519->vblank->val;
+	u64 frame_us = div64_u64((lines << imx519->long_exp_shift) *
+				 imx519->mode->line_length_pix * USEC_PER_SEC,
+				 imx519->phy_cfg->pixel_rate);
+	ktime_t timeout = ktime_add_us(ktime_get(),
+				       2 * frame_us + 300 * USEC_PER_MSEC);
+	u64 val;
+	int ret;
+
+	for (;;) {
+		ret = cci_read(imx519->regmap, CCS_R_FRAME_COUNT, &val, NULL);
+		if (ret)
+			return ret;
+		if (val != count)
+			return 0;
+		if (ktime_after(ktime_get(), timeout))
+			return -ETIMEDOUT;
+		usleep_range(10000, 11000);
+	}
+}
+
+static int __imx519_start_streaming(struct imx519 *imx519)
 {
 	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
 	const struct imx519_reg_list *reg_list;
@@ -1388,6 +1418,61 @@ static int imx519_start_streaming(struct imx519 *imx519)
 	/* set stream on register */
 	return cci_write(imx519->regmap, CCS_R_MODE_SELECT,
 			CCS_MODE_SELECT_STREAMING, NULL);
+}
+
+static int imx519_start_streaming(struct imx519 *imx519)
+{
+	struct i2c_client *client = v4l2_get_subdevdata(&imx519->sd);
+	unsigned int attempt;
+	u64 count;
+	int ret;
+
+	/*
+	 * Now and then, most often on the first start after boot, the sensor
+	 * takes the whole configuration and the stream-on write but never
+	 * starts: the frame counter stays put and no frame reaches the
+	 * receiver. Standby and stream-on again does not help; a power cycle
+	 * does.
+	 */
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt) {
+			/*
+			 * The supplies are GPIO switches without active
+			 * discharge: keep them off long enough to drop.
+			 */
+			unsigned int off_ms = attempt == 1 ? 200 : 1000;
+
+			dev_warn(&client->dev,
+				 "sensor did not start streaming, power cycling it (%u ms off)\n",
+				 off_ms);
+			imx519_power_off(&client->dev);
+			msleep(off_ms);
+			ret = imx519_power_on(&client->dev);
+			if (ret)
+				return ret;
+		}
+
+		ret = cci_read(imx519->regmap, CCS_R_FRAME_COUNT, &count, NULL);
+		if (ret)
+			return ret;
+
+		ret = __imx519_start_streaming(imx519);
+		if (ret)
+			return ret;
+
+		ret = imx519_wait_first_frame(imx519, count);
+		if (!ret && attempt)
+			dev_info(&client->dev, "sensor started after power cycle %u\n",
+				 attempt);
+		if (ret != -ETIMEDOUT)
+			return ret;
+	}
+
+	dev_err(&client->dev, "sensor did not start streaming\n");
+	cci_write(imx519->regmap, CCS_R_MODE_SELECT,
+		  CCS_MODE_SELECT_SOFTWARE_STANDBY, NULL);
+
+	return -EIO;
 }
 
 static void imx519_stop_streaming(struct imx519 *imx519)
