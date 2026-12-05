@@ -37,10 +37,12 @@
 /*
  * Pixel rates reported to userspace.
  * D-PHY: 4 lanes * 740 MHz * 2 bits/symbol / 10 bpp = 592 Mpix/s
- * C-PHY: 3 trios * 500.4 MHz * 2.28 bits/symbol * 16/7 / 10 bpp ≈ 1143.77 Mpix/s
+ * C-PHY: the pixel array rate, not the link bandwidth: the VT PLL runs at
+ * 24 MHz / 4 * 343 = 2058 MHz and gives 2058 / 3 = 686 Mpix/s. Measured: the
+ * full-resolution mode (16896 x 3571) runs at 11.37 fps.
  */
 #define IMX519_PIXEL_RATE_DPHY		592000000LL
-#define IMX519_PIXEL_RATE_CPHY		1143770000LL
+#define IMX519_PIXEL_RATE_CPHY		686000000LL
 
 /*
  * Internal total pixel clock used for frame-length timing math.
@@ -48,10 +50,11 @@
  * distinct from the V4L2 pixel rate (active data bandwidth on the link).
  *
  * D-PHY: 8320 * 4006 * 30 = 999897600
- * C-PHY: 16896 * 3572 * 10 = 603471120 (full-res 10fps), verified across modes
+ * C-PHY: the same as the pixel rate; the modes then run at 11.37, 21, 30, 60
+ * and 120 fps.
  */
 #define IMX519_PIXCLK_DPHY		999897600LL
-#define IMX519_PIXCLK_CPHY		603471120LL
+#define IMX519_PIXCLK_CPHY		IMX519_PIXEL_RATE_CPHY
 
 #define IMX519_FRAME_LENGTH_MAX		0xffdc
 
@@ -681,11 +684,11 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		},
 		.timeperframe_min = {
 			.numerator = 100,
-			.denominator = 1000
+			.denominator = 1137
 		},
 		.timeperframe_default = {
 			.numerator = 100,
-			.denominator = 1000
+			.denominator = 1137
 		},
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_regs),
