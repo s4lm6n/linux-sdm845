@@ -57,6 +57,8 @@ properties:
   vdd-supply: true
   vio-supply: true
 
+  panel: true
+
   rmi4-f01@1:
     type: object
     additionalProperties: false
