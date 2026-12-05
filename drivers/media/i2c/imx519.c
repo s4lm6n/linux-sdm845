@@ -1443,7 +1443,7 @@ static int imx519_start_streaming(struct imx519 *imx519)
 			 * The supplies are GPIO switches without active
 			 * discharge: keep them off long enough to drop.
 			 */
-			unsigned int off_ms = attempt == 1 ? 200 : 1000;
+			unsigned int off_ms = attempt == 1 ? 1000 : 2000;
 
 			dev_warn(&client->dev,
 				 "sensor did not start streaming, power cycling it (%u ms off)\n",
@@ -1455,23 +1455,25 @@ static int imx519_start_streaming(struct imx519 *imx519)
 				return ret;
 		}
 
+		/*
+		 * A sensor that hung may not even answer on I2C after a power
+		 * cycle: try the next, longer one then too.
+		 */
 		ret = cci_read(imx519->regmap, CCS_R_FRAME_COUNT, &count, NULL);
-		if (ret)
-			return ret;
-
-		ret = __imx519_start_streaming(imx519);
-		if (ret)
-			return ret;
-
-		ret = imx519_wait_first_frame(imx519, count);
-		if (!ret && attempt)
-			dev_info(&client->dev, "sensor started after power cycle %u\n",
-				 attempt);
-		if (ret != -ETIMEDOUT)
-			return ret;
+		if (!ret)
+			ret = __imx519_start_streaming(imx519);
+		if (!ret)
+			ret = imx519_wait_first_frame(imx519, count);
+		if (!ret) {
+			if (attempt)
+				dev_info(&client->dev,
+					 "sensor started after power cycle %u\n",
+					 attempt);
+			return 0;
+		}
 	}
 
-	dev_err(&client->dev, "sensor did not start streaming\n");
+	dev_err(&client->dev, "sensor did not start streaming: %d\n", ret);
 	cci_write(imx519->regmap, CCS_R_MODE_SELECT,
 		  CCS_MODE_SELECT_SOFTWARE_STANDBY, NULL);
 
