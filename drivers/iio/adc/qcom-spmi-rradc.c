@@ -8,10 +8,12 @@
  */
 
 #include <linux/bitfield.h>
-#include <linux/delay.h>
+#include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/lockdep.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -239,8 +241,9 @@ struct rradc_chip {
 	struct device *dev;
 	const struct qcom_spmi_pmic *pmic;
 	/*
-	 * Lock held while doing channel conversion
-	 * involving multiple register read/writes
+	 * Lock held while doing channel conversion (involving multiple
+	 * register read/writes) and post-processing using per-conversion
+	 * state such as batt_id_data.
 	 */
 	struct mutex conversion_lock;
 	struct regmap *regmap;
@@ -251,7 +254,6 @@ struct rradc_chip {
 
 static const int batt_id_delays[] = { 0, 1, 4, 12, 20, 40, 60, 80 };
 static const struct rradc_channel rradc_chans[RR_ADC_CHAN_MAX];
-static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX];
 
 static int rradc_read(struct rradc_chip *chip, u16 addr, __le16 *buf, int len)
 {
@@ -344,10 +346,12 @@ static int rradc_post_process_batt_id(struct rradc_chip *chip, u16 adc_code,
 	uint32_t current_value;
 	int64_t r_id;
 
+	lockdep_assert_held(&chip->conversion_lock);
+
 	current_value = chip->batt_id_data;
-	r_id = ((int64_t)adc_code * RR_ADC_FS_VOLTAGE_MV);
-	r_id = div64_s64(r_id, (RR_ADC_CHAN_MSB * current_value));
-	*result_ohms = (int)(r_id * MILLI);
+	r_id = (int64_t)adc_code * RR_ADC_FS_VOLTAGE_MV * MILLI;
+	r_id = div64_s64(r_id, (int64_t)RR_ADC_CHAN_MSB * current_value);
+	*result_ohms = (int)r_id;
 
 	return 0;
 }
@@ -424,8 +428,8 @@ static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 					  enum rradc_channel_id chan_address)
 {
 	const struct rradc_channel *chan = &rradc_chans[chan_address];
-	const struct iio_chan_spec *iio_chan = &rradc_iio_chans[chan_address];
-	int ret, i;
+	bool ready;
+	int ret;
 
 	if (chan->trigger_mask == 0) {
 		dev_err(chip->dev, "Channel doesn't have a trigger mask\n");
@@ -437,7 +441,7 @@ static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 	if (ret < 0) {
 		dev_err(chip->dev,
 			"Failed to apply trigger for channel '%s' ret=%d\n",
-			iio_chan->extend_name, ret);
+			chan->label, ret);
 		return ret;
 	}
 
@@ -448,21 +452,15 @@ static int rradc_read_status_in_cont_mode(struct rradc_chip *chip,
 	}
 
 	/*
-	 * The wait/sleep values were found through trial and error,
-	 * this is mostly for the battery ID channel which takes some
-	 * time to settle.
+	 * Wait for the round-robin ADC to complete the conversion; the battery
+	 * ID channel in particular sweeps multiple pull-up currents with a
+	 * settling delay and can take more than 200 ms.
 	 */
-	for (i = 0; i < 5; i++) {
-		if (rradc_is_ready(chip, chan_address))
-			break;
-		usleep_range(50000, 50000 + 500);
-	}
-
-	if (i == 5) {
-		dev_err(chip->dev, "Channel '%s' is not ready\n",
-			iio_chan->extend_name);
-		ret = -ETIMEDOUT;
-	}
+	ret = read_poll_timeout(rradc_is_ready, ready, ready,
+				20 * USEC_PER_MSEC, 2500 * USEC_PER_MSEC,
+				false, chip, chan_address);
+	if (ret < 0)
+		dev_err(chip->dev, "Channel '%s' is not ready\n", chan->label);
 
 	rradc_disable_continuous_mode(chip);
 
@@ -511,11 +509,10 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 			       enum rradc_channel_id chan_address, u16 *data)
 {
 	const struct rradc_channel *chan = &rradc_chans[chan_address];
-	const struct iio_chan_spec *iio_chan = &rradc_iio_chans[chan_address];
 	int ret;
 	__le16 buf[3];
 
-	mutex_lock(&chip->conversion_lock);
+	lockdep_assert_held(&chip->conversion_lock);
 
 	switch (chan_address) {
 	case RR_ADC_BATT_ID:
@@ -523,7 +520,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev, "Battery ID conversion failed:%d\n",
 				ret);
-			goto unlock_out;
+			return ret;
 		}
 		break;
 
@@ -533,7 +530,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (ret < 0) {
 			dev_err(chip->dev,
 				"Error reading in continuous mode:%d\n", ret);
-			goto unlock_out;
+			return ret;
 		}
 		break;
 	default:
@@ -544,9 +541,8 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 			 * no USB cable is attached
 			 */
 			dev_dbg(chip->dev, "channel '%s' is not ready\n",
-				iio_chan->extend_name);
-			ret = -ENODATA;
-			goto unlock_out;
+				chan->label);
+			return -ENODATA;
 		}
 		break;
 	}
@@ -554,7 +550,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 	ret = rradc_read(chip, chan->lsb, buf, chan->size);
 	if (ret) {
 		dev_err(chip->dev, "read data failed\n");
-		goto unlock_out;
+		return ret;
 	}
 
 	/*
@@ -569,8 +565,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		if (!batt_id_150 && !batt_id_15 && !batt_id_5) {
 			dev_err(chip->dev,
 				"Invalid batt_id values with all zeros\n");
-			ret = -EINVAL;
-			goto unlock_out;
+			return -EINVAL;
 		}
 
 		if (batt_id_150 <= RR_ADC_BATT_ID_RANGE) {
@@ -591,10 +586,7 @@ static int rradc_do_conversion(struct rradc_chip *chip,
 		*data = le16_to_cpu(buf[0]);
 	}
 
-unlock_out:
-	mutex_unlock(&chip->conversion_lock);
-
-	return ret;
+	return 0;
 }
 
 static int rradc_read_scale(struct rradc_chip *chip, int chan_address, int *val,
@@ -744,7 +736,9 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 	case IIO_CHAN_INFO_OFFSET:
 		return rradc_read_offset(chip, chan_spec->address, val);
 	case IIO_CHAN_INFO_RAW:
+		mutex_lock(&chip->conversion_lock);
 		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
+		mutex_unlock(&chip->conversion_lock);
 		if (ret < 0)
 			return ret;
 
@@ -754,11 +748,15 @@ static int rradc_read_raw(struct iio_dev *indio_dev,
 		chan = &rradc_chans[chan_spec->address];
 		if (!chan->scale_fn)
 			return -EINVAL;
+
+		mutex_lock(&chip->conversion_lock);
 		ret = rradc_do_conversion(chip, chan_spec->address, &adc_code);
+		if (ret >= 0)
+			ret = chan->scale_fn(chip, adc_code, val);
+		mutex_unlock(&chip->conversion_lock);
 		if (ret < 0)
 			return ret;
 
-		*val = chan->scale_fn(chip, adc_code, val);
 		return IIO_VAL_INT;
 	default:
 		return -EINVAL;
@@ -848,7 +846,8 @@ static const struct rradc_channel rradc_chans[RR_ADC_CHAN_MAX] = {
 static const struct iio_chan_spec rradc_iio_chans[RR_ADC_CHAN_MAX] = {
 	{
 		.type = IIO_RESISTANCE,
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
+				      BIT(IIO_CHAN_INFO_PROCESSED),
 		.address = RR_ADC_BATT_ID,
 		.channel = 0,
 		.indexed = 1,

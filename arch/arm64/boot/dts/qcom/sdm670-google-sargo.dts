@@ -16,6 +16,7 @@
 
 &battery {
 	charge-full-design-microamp-hours = <3000000>;
+	charge-term-current-microamp = <150000>;
 };
 
 &framebuffer {

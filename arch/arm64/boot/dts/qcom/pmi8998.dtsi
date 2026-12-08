@@ -38,6 +38,44 @@
 			status = "disabled";
 		};
 
+		pmi8998_fg: fuel-gauge@4000 {
+			compatible = "qcom,pmi8998-fg";
+			reg = <0x4000>, <0x4100>, <0x4400>,
+			      <0x4800>, <0x4900>, <0x4a00>;
+			reg-names = "batt-soc", "batt-info", "mem-if",
+				    "dma0", "dma1", "dma2";
+
+			interrupts = <0x2 0x40 0x0 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x40 0x1 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x40 0x2 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x40 0x3 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x40 0x4 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x40 0x5 IRQ_TYPE_EDGE_RISING>,
+				     <0x2 0x40 0x6 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x40 0x7 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x0 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x1 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x2 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x3 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x41 0x6 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x44 0x0 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x44 0x1 IRQ_TYPE_EDGE_BOTH>,
+				     <0x2 0x44 0x2 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "soc-update", "soc-ready",
+					  "bsoc-delta", "msoc-delta",
+					  "msoc-low", "msoc-empty",
+					  "msoc-high", "msoc-full",
+					  "vbatt-pred-delta", "vbatt-low",
+					  "esr-delta", "batt-missing",
+					  "batt-temp-delta",
+					  "ima-rdy", "mem-xcp", "dma-grant";
+
+			io-channels = <&pmi8998_rradc 0>;
+			io-channel-names = "batt-id";
+
+			status = "disabled";
+		};
+
 		pmi8998_gpios: gpio@c000 {
 			compatible = "qcom,pmi8998-gpio", "qcom,spmi-gpio";
 			reg = <0xc000>;

@@ -86,8 +86,11 @@
 		compatible = "simple-battery";
 
 		charge-full-design-microamp-hours = <3850000>;
+		charge-term-current-microamp = <200000>;
 		voltage-min-design-microvolt = <3200000>;
 		voltage-max-design-microvolt = <4400000>;
+		operating-range-celsius = <0 50>;
+		alert-celsius = <5 40>;
 	};
 
 	vph_pwr: vph-pwr-regulator {
@@ -623,6 +626,15 @@
 
 &pm8998_resin {
 	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&pmi8998_fg {
+	monitored-battery = <&battery>;
+	power-supplies = <&pmi8998_charger>;
+	qcom,battery-thermal-coefficients = [9d 50 ff];
+	qcom,ibatt-sensing-source = "batfet-smb";
+
 	status = "okay";
 };
 
