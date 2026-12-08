@@ -9,6 +9,8 @@
 
 #include <linux/bitfield.h>
 #include <linux/i2c.h>
+#include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/nvmem-provider.h>
 #include <linux/power_supply.h>
@@ -51,6 +53,7 @@
 #define MAX172XX_DEV_NAME_TYPE_MAX17201	BIT(0)
 #define MAX172XX_DEV_NAME_TYPE_MAX17205	(BIT(0) | BIT(2))
 #define MAX172XX_QR_TABLE10		0x22
+#define MAX172XX_FULL_CAP_REP		0x35	/* Reported full capacity */
 #define MAX172XX_BATT			0xDA	/* Battery voltage */
 #define MAX172XX_ATAVCAP		0xDF
 
@@ -291,7 +294,8 @@ static int max172xx_voltage_to_ps(unsigned int reg)
 static int max172xx_capacity_to_ps(unsigned int reg,
 				   struct max1720x_device_info *info)
 {
-	return reg * (500000 / info->rsense);	/* in uAh */
+	/* LSB: 5.0 uVh / RSense; RSense LSB is 10 uOhm */
+	return div_u64((u64)reg * 500000, info->rsense); /* in uAh */
 }
 
 /*
@@ -307,24 +311,20 @@ static int max172xx_temperature_to_ps(unsigned int reg)
 }
 
 /*
- * Calculating current registers resolution:
- *
- * RSense stored in 10^-5 Ohm, so measurement voltage must be
- * in 10^-11 Volts for get current in uA.
- * 16 bit current reg fullscale +/-51.2mV is 102400 uV.
- * So: 102400 / 65535 * 10^5 = 156252
+ * Current register LSB is 1.5625 uV / RSense (51.2 mV / 32768).
+ * RSense is stored in 10^-5 Ohm (10 uOhm), so multiplying by 156250 and
+ * dividing by RSense yields microamps.
  */
-static int max172xx_current_to_voltage(unsigned int reg)
+static int max172xx_current_to_ps(unsigned int reg,
+				  struct max1720x_device_info *info)
 {
-	int val = (int16_t)reg;
-
-	return val * 156252;
+	return div_s64((s64)(s16)reg * 156250, info->rsense);	/* in uA */
 }
 
 static int max172xx_battery_health(struct max1720x_device_info *info,
 				   unsigned int *health)
 {
-	unsigned int status;
+	unsigned int status, clear_mask;
 	int ret;
 
 	ret = regmap_read(info->regmap, MAX172XX_STATUS, &status);
@@ -345,12 +345,11 @@ static int max172xx_battery_health(struct max1720x_device_info *info,
 		*health = POWER_SUPPLY_HEALTH_GOOD;
 
 	/* Clear events which are not self-clearing to detect next events */
-	if (status > 0 && status != MAX172XX_STATUS_IMX) {
-		ret = regmap_set_bits(info->regmap, MAX172XX_STATUS,
-				      MAX172XX_STATUS_VMN |
-				      MAX172XX_STATUS_VMX |
-				      MAX172XX_STATUS_TMN |
-				      MAX172XX_STATUS_TMX);
+	clear_mask = status & (MAX172XX_STATUS_VMN | MAX172XX_STATUS_VMX |
+			       MAX172XX_STATUS_TMN | MAX172XX_STATUS_TMX);
+	if (clear_mask) {
+		ret = regmap_clear_bits(info->regmap, MAX172XX_STATUS,
+					clear_mask);
 		if (ret < 0)
 			return ret;
 	}
@@ -403,10 +402,18 @@ static int max1720x_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
 		ret = regmap_read(info->regmap, MAX172XX_TTE, &reg_val);
+		if (ret < 0)
+			return ret;
+		if (reg_val == U16_MAX)
+			return -ENODATA;
 		val->intval = max172xx_time_to_ps(reg_val);
 		break;
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
 		ret = regmap_read(info->regmap, MAX172XX_TTF, &reg_val);
+		if (ret < 0)
+			return ret;
+		if (reg_val == U16_MAX)
+			return -ENODATA;
 		val->intval = max172xx_time_to_ps(reg_val);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
@@ -415,14 +422,20 @@ static int max1720x_battery_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = regmap_read(info->regmap, MAX172XX_CURRENT, &reg_val);
-		val->intval = max172xx_current_to_voltage(reg_val) / info->rsense;
+		if (ret < 0)
+			return ret;
+		val->intval = max172xx_current_to_ps(reg_val, info);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_AVG:
 		ret = regmap_read(info->regmap, MAX172XX_AVG_CURRENT, &reg_val);
-		val->intval = max172xx_current_to_voltage(reg_val) / info->rsense;
+		if (ret < 0)
+			return ret;
+		val->intval = max172xx_current_to_ps(reg_val, info);
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
-		ret = regmap_read(info->regmap, MAX172XX_FULL_CAP, &reg_val);
+		ret = regmap_read(info->regmap, MAX172XX_FULL_CAP_REP, &reg_val);
+		if (ret < 0)
+			return ret;
 		val->intval = max172xx_capacity_to_ps(reg_val, info);
 		break;
 	case POWER_SUPPLY_PROP_MODEL_NAME:

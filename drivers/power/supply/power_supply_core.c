@@ -1108,22 +1108,22 @@ int power_supply_battery_info_get_prop(struct power_supply_battery_info *info,
 		val->intval = info->constant_charge_voltage_max_uv;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_AMBIENT_ALERT_MIN:
-		val->intval = info->temp_ambient_alert_min;
+		val->intval = info->temp_ambient_alert_min * 10;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_AMBIENT_ALERT_MAX:
-		val->intval = info->temp_ambient_alert_max;
+		val->intval = info->temp_ambient_alert_max * 10;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MIN:
-		val->intval = info->temp_alert_min;
+		val->intval = info->temp_alert_min * 10;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
-		val->intval = info->temp_alert_max;
+		val->intval = info->temp_alert_max * 10;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_MIN:
-		val->intval = info->temp_min;
+		val->intval = info->temp_min * 10;
 		return 0;
 	case POWER_SUPPLY_PROP_TEMP_MAX:
-		val->intval = info->temp_max;
+		val->intval = info->temp_max * 10;
 		return 0;
 	default:
 		return -EINVAL;
