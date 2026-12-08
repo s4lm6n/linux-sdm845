@@ -149,14 +149,28 @@ ssize_t kernel_read_file_from_path_initns(const char *path, loff_t offset,
 					  size_t *file_size,
 					  enum kernel_read_file_id id)
 {
+	struct nameidata *walk;
 	struct file *file;
 	ssize_t ret;
 
 	if (!path || !*path)
 		return -EINVAL;
 
+	/*
+	 * This is a lookup of its own, made on behalf of the kernel, even when
+	 * the caller is in the middle of a path walk: a driver can load
+	 * firmware from ->open(). Nested lookups share the symlink budget of
+	 * the walk they are nested in, and restore_nameidata() hands their
+	 * count back to it. Firmware loading tries every search path and
+	 * suffix, each through symlinks such as /lib, so a few files loaded
+	 * from one open() use up MAXSYMLINKS and fail with -ELOOP. Start from a
+	 * fresh budget and leave the caller's walk untouched.
+	 */
+	walk = current->nameidata;
+	current->nameidata = NULL;
 	scoped_with_init_fs()
 		file = filp_open(path, O_RDONLY, 0);
+	current->nameidata = walk;
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 
