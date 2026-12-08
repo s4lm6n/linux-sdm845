@@ -1238,10 +1238,11 @@
 		compatible = "qcom,wcn3990-bt";
 
 		/*
-		 * This path is relative to the qca/
+		 * These paths are relative to the qca/
 		 * subdir under lib/firmware.
 		 */
-		firmware-name = "OnePlus/enchilada/crnv21.bin";
+		firmware-name = "OnePlus/enchilada/crnv21.bin",
+				"OnePlus/enchilada/crbtfw21.tlv";
 
 		vddio-supply = <&vreg_pmu_io>;
 		vddxo-supply = <&vreg_pmu_xo>;
