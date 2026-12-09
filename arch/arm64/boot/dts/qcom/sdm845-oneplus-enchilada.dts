@@ -109,6 +109,18 @@
 	};
 };
 
+&q6core {
+	qcom,acdb-name = "qcom/sdm845/OnePlus/enchilada/acdb/MTP_Global_cal.acdb";
+};
+
+&q6voicedai {
+	qcom,acdb-voice-names = "qcom/sdm845/OnePlus/enchilada/acdb/MTP_Handset_cal.acdb",
+				"qcom/sdm845/OnePlus/enchilada/acdb/MTP_Speaker_cal.acdb",
+				"qcom/sdm845/OnePlus/enchilada/acdb/MTP_Headset_cal.acdb";
+	/* earpiece and bottom microphone */
+	qcom,acdb-voice-ids = <4 7>;
+};
+
 &rmi4_f12 {
 	touchscreen-y-mm = <144>;
 	syna,clip-y-high = <2279>;
