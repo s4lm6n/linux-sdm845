@@ -236,7 +236,85 @@ static int q6voice_put_topology_kctrl(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+static int q6voice_get_acdb_kctrl(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	enum q6voice_path_type path = q6voice_get_path(mc->reg);
+
+	if (path >= Q6VOICE_PATH_COUNT)
+		return -EINVAL;
+
+	ucontrol->value.integer.value[0] =
+		q6voice_get_acdb_id(v, path, !!mc->shift);
+	return 0;
+}
+
+static int q6voice_put_acdb_kctrl(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	enum q6voice_path_type path = q6voice_get_path(mc->reg);
+	u32 val = ucontrol->value.integer.value[0];
+
+	if (path >= Q6VOICE_PATH_COUNT)
+		return -EINVAL;
+	if (q6voice_get_acdb_id(v, path, !!mc->shift) == val)
+		return 0;
+
+	q6voice_set_acdb_id(v, path, !!mc->shift, val);
+	return 1;
+}
+
+static int q6voice_get_vol_step_kctrl(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	enum q6voice_path_type path = q6voice_get_path(mc->reg);
+
+	if (path >= Q6VOICE_PATH_COUNT)
+		return -EINVAL;
+
+	ucontrol->value.integer.value[0] = q6voice_get_rx_vol_step(v, path);
+	return 0;
+}
+
+static int q6voice_put_vol_step_kctrl(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = snd_kcontrol_chip(kcontrol);
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kcontrol->private_value;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	enum q6voice_path_type path = q6voice_get_path(mc->reg);
+	u32 val = ucontrol->value.integer.value[0];
+	int ret;
+
+	if (path >= Q6VOICE_PATH_COUNT)
+		return -EINVAL;
+	if (q6voice_get_rx_vol_step(v, path) == val)
+		return 0;
+
+	ret = q6voice_set_rx_vol_step(v, path, val);
+	return ret ?: 1;
+}
+
 static const struct snd_kcontrol_new q6voice_kcontrols[] = {
+	SOC_SINGLE_EXT("VoiceMMode1 TX ACDB ID", VOICEMMODE1, 1, S32_MAX, 0,
+		       q6voice_get_acdb_kctrl, q6voice_put_acdb_kctrl),
+	SOC_SINGLE_EXT("VoiceMMode1 RX ACDB ID", VOICEMMODE1, 0, S32_MAX, 0,
+		       q6voice_get_acdb_kctrl, q6voice_put_acdb_kctrl),
+	SOC_SINGLE_EXT("VoiceMMode1 RX Volume Step", VOICEMMODE1, 0, 15, 0,
+		       q6voice_get_vol_step_kctrl, q6voice_put_vol_step_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 TX Topology", VOICEMMODE1, 1, S32_MAX, 0,
 		       q6voice_get_topology_kctrl, q6voice_put_topology_kctrl),
 	SOC_SINGLE_EXT("VoiceMMode1 RX Topology", VOICEMMODE1, 0, S32_MAX, 0,

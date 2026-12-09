@@ -30,4 +30,12 @@ u32 q6voice_get_topology(struct q6voice *v, enum q6voice_path_type path,
 void q6voice_set_topology(struct q6voice *v, enum q6voice_path_type path,
 			  bool capture, u32 topo);
 
+u32 q6voice_get_acdb_id(struct q6voice *v, enum q6voice_path_type path,
+			bool capture);
+void q6voice_set_acdb_id(struct q6voice *v, enum q6voice_path_type path,
+			 bool capture, u32 id);
+u32 q6voice_get_rx_vol_step(struct q6voice *v, enum q6voice_path_type path);
+int q6voice_set_rx_vol_step(struct q6voice *v, enum q6voice_path_type path,
+			    u32 step);
+
 #endif /* _Q6_VOICE_H */

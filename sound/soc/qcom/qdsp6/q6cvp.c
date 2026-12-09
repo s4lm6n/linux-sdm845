@@ -4,6 +4,7 @@
 
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/slab.h>
 #include <linux/soc/qcom/apr.h>
 #include "q6cvp.h"
 #include "q6voice-common.h"
@@ -45,6 +46,47 @@
 #define VOC_SET_MEDIA_FORMAT_PARAM_TOKEN		2
 
 #define VSS_NUM_CHANNELS_MAX 8
+
+#define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG		0x00011371
+#define VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG	0x00011372
+#define VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA	0x00013079
+#define VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CALIBRATION_DATA	0x0001307A
+#define VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307B
+#define VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307C
+
+#define VSS_IVOLUME_CMD_SET_STEP			0x000112C2
+#define VSS_IVOLUME_DIRECTION_RX			1
+
+#define VSS_COL_INFO_SIZE_MAX				324
+
+struct vss_ivocproc_cmd_register_device_config_cmd {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
+
+struct vss_ivocproc_cmd_register_cal_data_cmd {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+
+	/*
+	 * Number of columns followed by { column id, column type, default
+	 * value } for each, in the order they appear in the table.
+	 */
+	u8 column_info[VSS_COL_INFO_SIZE_MAX];
+} __packed;
+
+struct vss_ivolume_cmd_set_step_cmd {
+	struct apr_hdr hdr;
+	u16 direction;
+	u32 value;
+	u16 ramp_duration_ms;
+} __packed;
 
 struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 	struct apr_hdr hdr;
@@ -323,6 +365,93 @@ int q6cvp_enable(struct q6voice_session *cvp, bool state)
 	return q6voice_common_send(cvp, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6cvp_enable);
+
+int q6cvp_register_dev_cfg(struct q6voice_session *cvp, u32 mem_handle,
+			   u64 addr, u32 size)
+{
+	struct vss_ivocproc_cmd_register_device_config_cmd cmd = {};
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG;
+	cmd.mem_handle = mem_handle;
+	cmd.mem_address_lsw = lower_32_bits(addr);
+	cmd.mem_address_msw = upper_32_bits(addr);
+	cmd.mem_size = size;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_dev_cfg);
+
+/**
+ * q6cvp_register_cal() - register a column-indexed calibration table
+ * @cvp: CVP session
+ * @dynamic: false for the static table, true for the volume dependent one
+ * @mem_handle: handle of the mapped memory holding the table
+ * @addr: DSP address of the table
+ * @size: size of the table
+ * @cols: column info
+ * @cols_size: size of @cols
+ */
+int q6cvp_register_cal(struct q6voice_session *cvp, bool dynamic,
+		       u32 mem_handle, u64 addr, u32 size,
+		       const void *cols, size_t cols_size)
+{
+	struct vss_ivocproc_cmd_register_cal_data_cmd *cmd;
+	int ret;
+
+	if (cols_size > VSS_COL_INFO_SIZE_MAX)
+		return -EINVAL;
+
+	cmd = kzalloc_obj(*cmd);
+	if (!cmd)
+		return -ENOMEM;
+
+	cmd->hdr.pkt_size = sizeof(*cmd);
+	cmd->hdr.opcode = dynamic ?
+		VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA :
+		VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA;
+	cmd->mem_handle = mem_handle;
+	cmd->mem_address_lsw = lower_32_bits(addr);
+	cmd->mem_address_msw = upper_32_bits(addr);
+	cmd->mem_size = size;
+	memcpy(cmd->column_info, cols, cols_size);
+
+	ret = q6voice_common_send(cvp, &cmd->hdr);
+	kfree(cmd);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6cvp_register_cal);
+
+int q6cvp_deregister_cal(struct q6voice_session *cvp, enum q6cvp_cal cal)
+{
+	static const u32 opcodes[] = {
+		[Q6CVP_CAL_DEV_CFG] = VSS_IVOCPROC_CMD_DEREGISTER_DEVICE_CONFIG,
+		[Q6CVP_CAL_STATIC] = VSS_IVOCPROC_CMD_DEREGISTER_STATIC_CALIBRATION_DATA,
+		[Q6CVP_CAL_DYNAMIC] = VSS_IVOCPROC_CMD_DEREGISTER_DYNAMIC_CALIBRATION_DATA,
+	};
+	struct apr_pkt cmd;
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = opcodes[cal];
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_deregister_cal);
+
+/* Select the rx volume step, i.e. the row of the dynamic calibration */
+int q6cvp_set_rx_vol_step(struct q6voice_session *cvp, u32 step)
+{
+	struct vss_ivolume_cmd_set_step_cmd cmd = {};
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOLUME_CMD_SET_STEP;
+	cmd.direction = VSS_IVOLUME_DIRECTION_RX;
+	cmd.value = step;
+	cmd.ramp_duration_ms = 0;
+
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_rx_vol_step);
 
 static int q6cvp_probe(struct apr_device *adev)
 {
