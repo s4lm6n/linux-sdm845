@@ -1287,7 +1287,17 @@
 	status = "okay";
 };
 
+&q6core {
+	qcom,acdb-name = "qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Global_cal.acdb";
+};
+
 &q6voicedai {
+	qcom,acdb-voice-names = "qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Handset_cal.acdb",
+				"qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Speaker_cal.acdb",
+				"qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Headset_cal.acdb";
+	/* earpiece and bottom microphone */
+	qcom,acdb-voice-ids = <4 7>;
+
 	dai@1 {
 		reg = <VOICEMMODE1>;
 	};
