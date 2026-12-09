@@ -12,13 +12,22 @@ struct sk_buff;
 /**
  * struct qrtr_endpoint - endpoint handle
  * @xmit: Callback for outgoing packets
+ * @wakeup: Optional callback for an incoming packet queued to a userspace
+ *	    socket, called in the context of qrtr_endpoint_post()
  *
  * The socket buffer passed to the xmit function becomes owned by the endpoint
  * driver.  As such, when the driver is done with the buffer, it should
  * call kfree_skb() on failure, or consume_skb() on success.
+ *
+ * A transport that can wake the system reports a wakeup event from @wakeup:
+ * userspace may have to handle the packet, e.g. an incoming call. Packets for
+ * kernel sockets (the name service, QMI clients in drivers) are handled
+ * without userspace and don't call @wakeup, so the replies a driver gets
+ * while it suspends don't abort a system suspend.
  */
 struct qrtr_endpoint {
 	int (*xmit)(struct qrtr_endpoint *ep, struct sk_buff *skb);
+	void (*wakeup)(struct qrtr_endpoint *ep);
 	/* private: not for endpoint use */
 	struct qrtr_node *node;
 };
