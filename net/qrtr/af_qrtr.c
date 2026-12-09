@@ -560,6 +560,9 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 			goto err;
 		}
 
+		if (ep->wakeup && !ipc->sk.sk_kern_sock)
+			ep->wakeup(ep);
+
 		qrtr_port_put(ipc);
 	}
 
