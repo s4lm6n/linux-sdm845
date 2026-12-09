@@ -43,6 +43,32 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
 	u16 handle;
 } __packed;
 
+#define VSS_IMEMORY_CMD_MAP_PHYSICAL			0x00011334
+#define VSS_IMEMORY_RSP_MAP				0x00011336
+#define VSS_IMEMORY_CMD_UNMAP				0x00011337
+
+/* Map shared memory described by a memory table for use by the CVD */
+struct vss_imemory_cmd_map_physical_cmd {
+	struct apr_hdr hdr;
+
+	/* Location and size of the memory table */
+	u32 table_addr_lsw;
+	u32 table_addr_msw;
+	u32 table_size;
+
+	u8 is_cached;
+	u16 cache_line_size;
+	u32 access_mask;
+	u32 page_align;
+	u8 min_data_width;
+	u8 max_data_width;
+} __packed;
+
+struct vss_imemory_cmd_unmap_cmd {
+	struct apr_hdr hdr;
+	u32 mem_handle;
+} __packed;
+
 #define VSS_IMVM_CMD_START_VOICE			0x00011190
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
 
@@ -135,6 +161,48 @@ int q6mvm_start(struct q6voice_session *mvm, bool state)
 	return q6voice_common_send(mvm, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6mvm_start);
+
+/**
+ * q6mvm_map_memory() - map shared memory for the CVD
+ * @mvm: MVM session
+ * @table_addr: DSP address of a memory table describing the memory blocks
+ * @table_size: size of the memory table
+ * @mem_handle: returns the handle to use in commands referring to the memory
+ */
+int q6mvm_map_memory(struct q6voice_session *mvm, u64 table_addr,
+		     u32 table_size, u32 *mem_handle)
+{
+	struct vss_imemory_cmd_map_physical_cmd cmd = {};
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IMEMORY_CMD_MAP_PHYSICAL;
+
+	cmd.table_addr_lsw = lower_32_bits(table_addr);
+	cmd.table_addr_msw = upper_32_bits(table_addr);
+	cmd.table_size = table_size;
+	cmd.is_cached = true;
+	cmd.cache_line_size = 128;
+	cmd.access_mask = 3;
+	cmd.page_align = 4096;
+	cmd.min_data_width = 8;
+	cmd.max_data_width = 64;
+
+	return q6voice_common_send_rsp(mvm, &cmd.hdr, VSS_IMEMORY_RSP_MAP,
+				       mem_handle);
+}
+EXPORT_SYMBOL_GPL(q6mvm_map_memory);
+
+int q6mvm_unmap_memory(struct q6voice_session *mvm, u32 mem_handle)
+{
+	struct vss_imemory_cmd_unmap_cmd cmd = {};
+
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IMEMORY_CMD_UNMAP;
+	cmd.mem_handle = mem_handle;
+
+	return q6voice_common_send(mvm, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6mvm_unmap_memory);
 
 static int q6mvm_probe(struct apr_device *adev)
 {

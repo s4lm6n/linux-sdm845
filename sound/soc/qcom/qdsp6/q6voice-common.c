@@ -167,8 +167,21 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
-	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
+	if (data->hdr.opcode != APR_BASIC_RSP_RESULT) {
+		spin_lock_irqsave(&s->lock, flags);
+		if (s->expected_rsp && data->hdr.opcode == s->expected_rsp &&
+		    data->payload_size >= sizeof(u32)) {
+			s->rsp_data = *(u32 *)data->payload;
+			s->result = 0;
+			s->expected_rsp = 0;
+			s->expected_opcode = 0;
+			spin_unlock_irqrestore(&s->lock, flags);
+			wake_up(&s->wait);
+			return;
+		}
+		spin_unlock_irqrestore(&s->lock, flags);
 		return; /* Not handled here */
+	}
 
 	dev_dbg(s->dev, "basic result: opcode %#x, status: %#x\n",
 		result->opcode, result->status);
@@ -192,6 +205,7 @@ static void q6voice_session_callback(struct q6voice_session *s,
 
 	s->result = result->status;
 	s->expected_opcode = 0;
+	s->expected_rsp = 0;
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	wake_up(&s->wait);
@@ -230,7 +244,9 @@ int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *
 }
 EXPORT_SYMBOL_GPL(q6voice_common_callback);
 
-int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+static int q6voice_common_send_wait(struct q6voice_session *s,
+				    struct apr_hdr *hdr, u32 rsp_opcode,
+				    u32 *rsp_data)
 {
 	unsigned long flags;
 	int ret;
@@ -243,7 +259,9 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 
 	spin_lock_irqsave(&s->lock, flags);
 	s->expected_opcode = hdr->opcode;
+	s->expected_rsp = rsp_opcode;
 	s->result = 0;
+	s->rsp_data = 0;
 	spin_unlock_irqrestore(&s->lock, flags);
 
 	ret = apr_send_pkt(s->svc->adev, (struct apr_pkt *)hdr);
@@ -254,6 +272,7 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 				 msecs_to_jiffies(TIMEOUT_MS));
 	if (!ret) {
 		s->expected_opcode = 0;
+		s->expected_rsp = 0;
 		return -ETIMEDOUT;
 	}
 
@@ -263,9 +282,25 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 		return -EIO;
 	}
 
+	if (rsp_data)
+		*rsp_data = s->rsp_data;
+
 	return 0;
 }
+
+int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
+{
+	return q6voice_common_send_wait(s, hdr, 0, NULL);
+}
 EXPORT_SYMBOL_GPL(q6voice_common_send);
+
+/* Send a command that is answered with @rsp_opcode instead of a basic result */
+int q6voice_common_send_rsp(struct q6voice_session *s, struct apr_hdr *hdr,
+			    u32 rsp_opcode, u32 *rsp_data)
+{
+	return q6voice_common_send_wait(s, hdr, rsp_opcode, rsp_data);
+}
+EXPORT_SYMBOL_GPL(q6voice_common_send_rsp);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice common session management");
