@@ -36,6 +36,14 @@ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
 	return rc;
 }
 
+/* a packet for userspace, see qrtr_endpoint_post() */
+static void qcom_smd_qrtr_wakeup(struct qrtr_endpoint *ep)
+{
+	struct qrtr_smd_dev *qdev = container_of(ep, struct qrtr_smd_dev, ep);
+
+	pm_wakeup_hard_event(qdev->dev);
+}
+
 /* from qrtr to smd */
 static int qcom_smd_qrtr_send(struct qrtr_endpoint *ep, struct sk_buff *skb)
 {
@@ -68,12 +76,20 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
 	qdev->channel = rpdev->ept;
 	qdev->dev = &rpdev->dev;
 	qdev->ep.xmit = qcom_smd_qrtr_send;
+	qdev->ep.wakeup = qcom_smd_qrtr_wakeup;
 
 	rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
 	if (rc)
 		return rc;
 
 	dev_set_drvdata(&rpdev->dev, qdev);
+
+	/*
+	 * Waking up for incoming messages is off by default. Userspace
+	 * enables it via sysfs, e.g. for incoming calls and SMS from the
+	 * modem.
+	 */
+	device_set_wakeup_capable(&rpdev->dev, true);
 
 	dev_dbg(&rpdev->dev, "Qualcomm SMD QRTR driver probed\n");
 
@@ -83,6 +99,8 @@ static int qcom_smd_qrtr_probe(struct rpmsg_device *rpdev)
 static void qcom_smd_qrtr_remove(struct rpmsg_device *rpdev)
 {
 	struct qrtr_smd_dev *qdev = dev_get_drvdata(&rpdev->dev);
+
+	device_set_wakeup_capable(&rpdev->dev, false);
 
 	qrtr_endpoint_unregister(&qdev->ep);
 
