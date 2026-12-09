@@ -450,9 +450,12 @@ static int q6core_load_and_register_topologies(struct device *dev)
 	if (ret)
 		return 0;
 
+	/* Without the custom topologies only the voice calibration is lost */
 	ret = request_firmware(&fw, fw_name, dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to load Global_cal.acdb");
+	if (ret) {
+		dev_warn(dev, "failed to load %s: %d\n", fw_name, ret);
+		return 0;
+	}
 
 	ret = acdb_get_global_property(fw, ACDB_TOPOLOGIES_BLOB, &topo_off);
 	if (ret) {
