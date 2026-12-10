@@ -2271,6 +2271,8 @@ config SND_SOC_TAS2557
 	  (tas2557_uCDSP.bin) to be present in the firmware search path;
 	  audio cannot pass through the device without it. Uses the
 	  tas2781-comlib(-i2c) helpers for paged register access.
+	  Also drives a TAS2559 together with the TAS2560 on its second
+	  channel (ti,tas2559, firmware tas2559_uCDSP.bin).
 
 config SND_SOC_TAS2562
 	tristate "Texas Instruments TAS2562 Mono Audio amplifier"
