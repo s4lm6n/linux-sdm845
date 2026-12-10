@@ -21,6 +21,14 @@
 // struct tas2557_priv::devs[].  Firmware, DAI, power and mute state are
 // shared by the group; DSP program bookkeeping, ASI slot offsets and the
 // reset/IRQ lines are per chip.
+//
+// A "ti,tas2559" node is a TAS2559 (chip 0) with the TAS2560 it drives as
+// its second channel (chip 1).  The TAS2559 has the register map of the
+// TAS2557 and the DSP; the TAS2560 has no DSP and its own, small register
+// map.  One firmware image (tas2559_uCDSP.bin) carries the blocks of both.
+// Its configurations each name the chips they play on, and userspace picks
+// one with the "Configuration" control.  Fault interrupts are not handled
+// for this pair.
 
 #include <linux/cleanup.h>
 #include <linux/crc8.h>
@@ -47,6 +55,12 @@
 #include <sound/tlv.h>
 
 #include "tas2557.h"
+
+/* What a DT node describes: TAS2557 chip(s), or a TAS2559 + TAS2560 pair */
+enum tas2557_type {
+	TAS2557_TYPE_TAS2557,
+	TAS2557_TYPE_TAS2559,
+};
 
 /* Special delay markers embedded in register sequence tables */
 #define TAS2557_UDELAY	0xFFFFFFFE
@@ -89,6 +103,7 @@ struct tas2557_config {
 	u32   program;		/* which program this config is for */
 	u32   pll;		/* which PLL config to use */
 	u32   sample_rate;
+	u32   devices;		/* TAS2559_CFG_DEV_* this config plays on */
 	struct tas2557_data data;
 };
 
@@ -147,6 +162,21 @@ struct tas2557_priv {
 	/* Which ASI (1 or 2) this board wires up (ti,asi-port, default 2) */
 	unsigned int asi_port;
 
+	/* ti,tas2559: chip 0 is a TAS2559, chip 1 the TAS2560 it drives */
+	bool is_tas2559;
+	/* The TAS2560 was powered up by the last startup sequence */
+	bool tas2560_on;
+	/*
+	 * TAS2559 pair: shut down at mute, while DAPM still has ClassD on
+	 * (powered stays true).  The next unmute starts it again.
+	 */
+	bool parked;
+	/*
+	 * Config picked with the "Configuration" control, -1 for the first
+	 * one of the program at the stream's rate.
+	 */
+	int config_sel;
+
 	/* Chip-specific state, one entry per tas_priv->tasdevice[] slot */
 	struct tas2557_dev devs[TAS2557_MAX_DEV];
 
@@ -181,7 +211,18 @@ struct tas2557_priv {
 
 	/* Volume control */
 	unsigned int dac_gain;
+	unsigned int tas2560_gain;
 };
+
+/*
+ * tas2557_ndsp() - number of chips with the TAS2557 register map.  They
+ * come first in devs[]; on a TAS2559 node the chip after them is the
+ * TAS2560, which every sequence below handles on its own.
+ */
+static unsigned int tas2557_ndsp(struct tas2557_priv *tas2557)
+{
+	return tas2557->is_tas2559 ? 1 : tas2557->tas_priv->ndev;
+}
 
 /*
  * tas2557_asi_reg() - pick the DAC format or RX offset register of
@@ -320,6 +361,53 @@ static const unsigned int tas2557_shutdown_tail_data[] = {
 };
 
 /*
+ * TAS2559 + TAS2560 sequences, from the TI Android driver
+ * (p_tas2559_*_data), split per chip.  The TAS2559 is wired on ASI1.
+ */
+static const unsigned int tas2559_default_data[] = {
+	TAS2557_CLK_ERR_CTRL, 0x00,	/* clock error detection off */
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+static const unsigned int tas2560_default_data[] = {
+	TAS2560_CLK_ERR_CTRL2, 0x21,	/* rampDown 15 dB/us, hysteresis */
+	TAS2560_CLK_ERR_CTRL,  0x00,	/* clock error detection off */
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+static const unsigned int tas2559_startup_data[] = {
+	TAS2557_GPIO1_PIN_REG,   0x01,	/* enable BCLK */
+	TAS2557_GPIO2_PIN_REG,   0x01,	/* enable WCLK */
+	TAS2557_POWER_CTRL2_REG, 0xA0,	/* Class-D, Boost power up */
+	TAS2557_POWER_CTRL2_REG, 0xA3,	/* Class-D, Boost, IV-sense power up */
+	TAS2557_POWER_CTRL1_REG, 0xF8,	/* PLL, DSP, clock dividers power up */
+	TAS2557_UDELAY, 2000,
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+static const unsigned int tas2560_startup_data[] = {
+	TAS2560_DEV_MODE_REG, TAS2560_DEV_MODE_PLAY,
+	TAS2560_MUTE_REG,     TAS2560_POWERED_MUTED,
+	TAS2557_UDELAY, 2000,
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+/* Mute and power down the TAS2560 output stage; standby follows later */
+static const unsigned int tas2560_shutdown_data[] = {
+	TAS2560_CLK_ERR_CTRL, 0x00,	/* clock error detection off */
+	TAS2560_MUTE_REG,     TAS2560_POWERED_MUTED,
+	TAS2560_MUTE_REG,     TAS2560_POWER_DOWN_MUTED,
+	TAS2557_MDELAY, 20,
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+static const unsigned int tas2559_shutdown_pin_data[] = {
+	TAS2557_GPIO1_PIN_REG, 0x00,	/* disable BCLK */
+	TAS2557_GPIO2_PIN_REG, 0x00,	/* disable WCLK */
+	0xFFFFFFFF, 0xFFFFFFFF
+};
+
+/*
  * Book/page/register access
  *
  * All register I/O goes through tas2781-comlib's tasdevice_dev_*()
@@ -388,14 +476,17 @@ static int tas2557_load_data(struct tas2557_priv *tas2557, unsigned int chn,
 	return ret;
 }
 
-/* tas2557_load_data_all - apply a {reg,val} sequence table to every chip */
+/*
+ * tas2557_load_data_all - apply a {reg,val} sequence table to every chip
+ * with the TAS2557 register map
+ */
 static int tas2557_load_data_all(struct tas2557_priv *tas2557,
 				 const unsigned int *data)
 {
 	unsigned int chn;
 	int ret;
 
-	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
+	for (chn = 0; chn < tas2557_ndsp(tas2557); chn++) {
 		ret = tas2557_load_data(tas2557, chn, data);
 		if (ret < 0)
 			return ret;
@@ -404,14 +495,17 @@ static int tas2557_load_data_all(struct tas2557_priv *tas2557,
 	return 0;
 }
 
-/* tas2557_write_all - write the same register/value to every chip */
+/*
+ * tas2557_write_all - write the same register/value to every chip with the
+ * TAS2557 register map
+ */
 static int tas2557_write_all(struct tas2557_priv *tas2557,
 			     unsigned int reg, unsigned int value)
 {
 	unsigned int chn;
 	int ret;
 
-	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
+	for (chn = 0; chn < tas2557_ndsp(tas2557); chn++) {
 		ret = tas2557_dev_write(tas2557, chn, reg, value);
 		if (ret < 0)
 			return ret;
@@ -420,7 +514,10 @@ static int tas2557_write_all(struct tas2557_priv *tas2557,
 	return 0;
 }
 
-/* tas2557_update_bits_all - update_bits the same register/mask/value on every chip */
+/*
+ * tas2557_update_bits_all - update_bits the same register/mask/value on
+ * every chip with the TAS2557 register map
+ */
 static int tas2557_update_bits_all(struct tas2557_priv *tas2557,
 				   unsigned int reg, unsigned int mask,
 				   unsigned int value)
@@ -428,7 +525,7 @@ static int tas2557_update_bits_all(struct tas2557_priv *tas2557,
 	unsigned int chn;
 	int ret;
 
-	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
+	for (chn = 0; chn < tas2557_ndsp(tas2557); chn++) {
 		ret = tas2557_dev_update_bits(tas2557, chn, reg, mask, value);
 		if (ret < 0)
 			return ret;
@@ -446,8 +543,160 @@ static int tas2557_asi_fmt_update_all(struct tas2557_priv *tas2557,
 {
 	unsigned int dac = tas2557_asi_reg(tas2557, TAS2557_ASI1_DAC_FORMAT_REG,
 					   TAS2557_ASI2_DAC_FORMAT_REG);
+	int ret;
 
-	return tas2557_update_bits_all(tas2557, dac, mask, value);
+	ret = tas2557_update_bits_all(tas2557, dac, mask, value);
+	if (ret < 0 || !tas2557->is_tas2559)
+		return ret;
+
+	/* The TAS2560 has both fields, with the same codes, in DAI_FMT */
+	if (mask == TAS2557_WORDLENGTH_MASK)
+		return tas2557_dev_update_bits(tas2557, TAS2560_CHN,
+					       TAS2560_DAI_FMT_REG,
+					       TAS2560_WORDLENGTH_MASK,
+					       value >> __ffs(TAS2557_WORDLENGTH_MASK));
+
+	return tas2557_dev_update_bits(tas2557, TAS2560_CHN, TAS2560_DAI_FMT_REG,
+				       TAS2560_DATAFORMAT_MASK,
+				       (value >> __ffs(TAS2557_FORMAT_MASK)) <<
+				       TAS2560_DATAFORMAT_SHIFT);
+}
+
+/*
+ * tas2557_load_defaults - registers every chip needs after a reset, before
+ * the firmware blocks
+ */
+static int tas2557_load_defaults(struct tas2557_priv *tas2557)
+{
+	int ret;
+
+	ret = tas2557_load_data_all(tas2557, tas2557_default_data);
+	if (ret < 0 || !tas2557->is_tas2559)
+		return ret;
+
+	ret = tas2557_load_data(tas2557, TAS2559_CHN, tas2559_default_data);
+	if (ret < 0)
+		return ret;
+
+	ret = tas2557_load_data(tas2557, TAS2560_CHN, tas2560_default_data);
+	if (ret < 0)
+		return ret;
+
+	/* Both chips release DOUT outside their slot; INT pin low = Hi-Z */
+	ret = tas2557_dev_update_bits(tas2557, TAS2559_CHN,
+				      TAS2557_ASI1_DAC_FORMAT_REG, BIT(0), BIT(0));
+	if (ret < 0)
+		return ret;
+
+	ret = tas2557_dev_update_bits(tas2557, TAS2560_CHN, TAS2560_ASI_CFG1_REG,
+				      TAS2560_DOUT_TRISTATE,
+				      TAS2560_DOUT_TRISTATE);
+	if (ret < 0)
+		return ret;
+
+	return tas2557_dev_update_bits(tas2557, TAS2559_CHN,
+				       TAS2559_GPIO_HIZ_CTRL2_REG,
+				       TAS2559_INT_PIN_HIZ, TAS2559_INT_PIN_HIZ);
+}
+
+/*
+ * tas2557_load_irq_config - route the fault interrupt.  Not done on a
+ * TAS2559 node, where no interrupt is requested.
+ */
+static int tas2557_load_irq_config(struct tas2557_priv *tas2557)
+{
+	if (tas2557->is_tas2559)
+		return 0;
+
+	return tas2557_load_data_all(tas2557, tas2557_irq_config);
+}
+
+/*
+ * tas2557_config_has_tas2560 - does the loaded config of a TAS2559 image
+ * play on the TAS2560?  The TAS2559 itself runs for every config: the
+ * TAS2560 gets its signal from it.
+ */
+static bool tas2557_config_has_tas2560(struct tas2557_priv *tas2557)
+{
+	const struct tas2557_firmware *fw = tas2557->fw;
+	unsigned int cfg = tas2557->devs[0].current_config;
+
+	return tas2557->is_tas2559 && fw && cfg < fw->num_configs &&
+	       (fw->configs[cfg].devices & TAS2559_CFG_DEV_B);
+}
+
+/* tas2560_set_mute - mute or unmute the TAS2560 output while it is powered */
+static int tas2560_set_mute(struct tas2557_priv *tas2557, bool mute)
+{
+	if (!tas2557->tas2560_on)
+		return 0;
+
+	return tas2557_dev_write(tas2557, TAS2560_CHN, TAS2560_MUTE_REG,
+				 mute ? TAS2560_POWERED_MUTED :
+					TAS2560_POWERED_UNMUTED);
+}
+
+/*
+ * tas2560_standby - mute the TAS2560, power its output stage down and put
+ * it in standby
+ */
+static int tas2560_standby(struct tas2557_priv *tas2557)
+{
+	int ret;
+
+	tas2557->tas2560_on = false;
+
+	ret = tas2557_load_data(tas2557, TAS2560_CHN, tas2560_shutdown_data);
+	if (ret < 0)
+		return ret;
+
+	return tas2557_dev_write(tas2557, TAS2560_CHN, TAS2560_DEV_MODE_REG,
+				 TAS2560_DEV_MODE_STANDBY);
+}
+
+static int tas2559_startup_sequence(struct tas2557_priv *tas2557)
+{
+	int ret;
+
+	ret = tas2557_load_data(tas2557, TAS2559_CHN, tas2559_startup_data);
+	if (ret < 0)
+		return ret;
+
+	/* The program block leaves the TAS2560 in play mode: park it */
+	if (!tas2557_config_has_tas2560(tas2557))
+		return tas2560_standby(tas2557);
+
+	ret = tas2557_load_data(tas2557, TAS2560_CHN, tas2560_startup_data);
+	if (ret < 0)
+		return ret;
+
+	tas2557->tas2560_on = true;
+
+	return 0;
+}
+
+static int tas2559_shutdown_sequence(struct tas2557_priv *tas2557)
+{
+	int ret;
+
+	/* TAS2560 output off first, standby once the TAS2559 is down */
+	tas2557->tas2560_on = false;
+	ret = tas2557_load_data(tas2557, TAS2560_CHN, tas2560_shutdown_data);
+	if (ret < 0)
+		return ret;
+
+	ret = tas2557_load_data(tas2557, TAS2559_CHN,
+				tas2557_shutdown_common_data);
+	if (ret < 0)
+		return ret;
+
+	ret = tas2557_dev_write(tas2557, TAS2560_CHN, TAS2560_DEV_MODE_REG,
+				TAS2560_DEV_MODE_STANDBY);
+	if (ret < 0)
+		return ret;
+
+	return tas2557_load_data(tas2557, TAS2559_CHN,
+				 tas2559_shutdown_pin_data);
 }
 
 /*
@@ -460,6 +709,9 @@ static int tas2557_write_rx_offset(struct tas2557_priv *tas2557,
 {
 	unsigned int reg = tas2557_asi_reg(tas2557, TAS2557_ASI1_OFFSET1_REG,
 					   TAS2557_ASI2_OFFSET1_REG);
+
+	if (chn >= tas2557_ndsp(tas2557))
+		reg = TAS2560_ASI_OFFSET1_REG;
 
 	return tas2557_dev_write(tas2557, chn, reg,
 				 tas2557->asi_delay + tas2557->devs[chn].asi_offset);
@@ -486,6 +738,9 @@ static int tas2557_startup_sequence(struct tas2557_priv *tas2557)
 	unsigned int chn;
 	int ret;
 
+	if (tas2557->is_tas2559)
+		return tas2559_startup_sequence(tas2557);
+
 	ret = tas2557_load_data_all(tas2557, tas2557_startup_common_data);
 	if (ret < 0)
 		return ret;
@@ -510,6 +765,9 @@ static int tas2557_shutdown_sequence(struct tas2557_priv *tas2557)
 				  tas2557_shutdown_asi1_data :
 				  tas2557_shutdown_asi2_data;
 	int ret;
+
+	if (tas2557->is_tas2559)
+		return tas2559_shutdown_sequence(tas2557);
 
 	ret = tas2557_load_data_all(tas2557, tas2557_shutdown_common_data);
 	if (ret < 0)
@@ -536,7 +794,7 @@ static int tas2557_shutdown_sequence(struct tas2557_priv *tas2557)
  *  64 bytes  ddc_name (null-padded)
  *   N bytes  description (null-terminated string)
  *   4 bytes  device_family  (must be 0)
- *   4 bytes  device         (2 = mono, 3 = stereo)
+ *   4 bytes  device         (2 = mono, 3 = stereo, 4 = TAS2559 + TAS2560)
  *   then PLLs, programs, configs
  *
  * Fields the driver does not use (size, checksum, timestamp, description,
@@ -642,8 +900,15 @@ static int fw_parse_header(struct tas2557_priv *tas2557,
 	}
 
 	fw->device = get_unaligned_be32(data); data += 4;
-	if (fw->device != TASDEVICE_DSP_TAS_2557_MONO &&
-	    fw->device != TASDEVICE_DSP_TAS_2557_DUAL_MONO) {
+	if (tas2557->is_tas2559) {
+		if (fw->device != TASDEVICE_DSP_TAS_2559) {
+			dev_err(tas2557->tas_priv->dev,
+				"unsupported device %u in firmware (expected 4=TAS2559)\n",
+				fw->device);
+			return -EINVAL;
+		}
+	} else if (fw->device != TASDEVICE_DSP_TAS_2557_MONO &&
+		   fw->device != TASDEVICE_DSP_TAS_2557_DUAL_MONO) {
 		dev_err(tas2557->tas_priv->dev,
 			"unsupported device %u in firmware (expected 2=mono or 3=stereo)\n",
 			fw->device);
@@ -911,15 +1176,18 @@ static int fw_parse_configs(struct tas2557_priv *tas2557,
 		remaining -= desc_len + 1;
 
 		/*
-		 * Device-count field present from driver_version 0x101.
-		 * Consume it (unused here) across the [0x101, 0x1ff] band
-		 * and for >= 0x300, matching the TI fw_parse_configuration.
+		 * Devices field present from driver_version 0x101, across
+		 * the [0x101, 0x1ff] band and for >= 0x300, matching the TI
+		 * fw_parse_configuration.  Only TAS2559 images use it: it
+		 * is the mask of the chips the config plays on.
 		 */
+		fw->configs[i].devices = TAS2559_CFG_DEV_A | TAS2559_CFG_DEV_B;
 		if (fw->driver_version >= PPC_DRIVER_CONFDEV ||
 		    (fw->driver_version >= PPC_DRIVER_CFGDEV_NONCRC &&
 		     fw->driver_version < PPC_DRIVER_CRCCHK)) {
 			if (remaining < 2)
 				return -EINVAL;
+			fw->configs[i].devices = get_unaligned_be16(data);
 			data += 2; remaining -= 2;
 		}
 
@@ -1074,7 +1342,9 @@ static int tas2557_load_block(struct tas2557_priv *tas2557,
  * DEV_B blocks target exactly one physical chip (selected by its index in
  * the DT `reg` array, see the ti,tas2557.yaml binding), device-independent
  * blocks (PGM_ALL, CFG_POST, CFG_POST_POWER) and the PLL block target every
- * chip in the group.  @chnend is clamped to tas2557->tas_priv->ndev, so a DEV_B block
+ * chip in the group that has a DSP, which leaves out the TAS2560 of a
+ * TAS2559 node: its blocks are all DEV_B ones, PST_POWERUP_DEV_B included.
+ * @chnend is clamped to tas2557->tas_priv->ndev, so a DEV_B block
  * becomes an empty range on a single-chip group instead of touching a
  * devs[] slot that was never populated.  Returns false for a block type
  * this driver does not recognise, so the caller does not apply it blindly.
@@ -1096,12 +1366,18 @@ static bool tas2557_block_chn_range(struct tas2557_priv *tas2557,
 		*chn = 1;
 		*chnend = 2;
 		break;
+	case TAS2559_BLOCK_PST_POWERUP_DEV_B:
+		if (!tas2557->is_tas2559)
+			return false;
+		*chn = TAS2560_CHN;
+		*chnend = TAS2560_CHN + 1;
+		break;
 	case TAS2557_BLOCK_PLL:
 	case TAS2557_BLOCK_PGM_ALL:
 	case TAS2557_BLOCK_CFG_POST:
 	case TAS2557_BLOCK_CFG_POST_POWER:
 		*chn = 0;
-		*chnend = tas2557->tas_priv->ndev;
+		*chnend = tas2557_ndsp(tas2557);
 		break;
 	default:
 		return false;
@@ -1211,20 +1487,28 @@ static int tas2557_load_config_data(struct tas2557_priv *tas2557,
 static int tas2557_load_config_post_power(struct tas2557_priv *tas2557)
 {
 	struct tas2557_config *config;
+	int ret;
 
 	if (!tas2557->fw || tas2557->devs[0].current_config >= tas2557->fw->num_configs)
 		return 0;
 
 	config = &tas2557->fw->configs[tas2557->devs[0].current_config];
 
+	ret = tas2557_load_fw_data_type(tas2557, &config->data,
+					TAS2557_BLOCK_CFG_POST_POWER);
+	if (ret < 0 || !tas2557->tas2560_on)
+		return ret;
+
+	/* The TAS2560 takes its coefficients only while it is powered up */
 	return tas2557_load_fw_data_type(tas2557, &config->data,
-					 TAS2557_BLOCK_CFG_POST_POWER);
+					 TAS2559_BLOCK_PST_POWERUP_DEV_B);
 }
 
 /*
  * tas2557_load_pll - apply a firmware PLL block to every chip in the group.
  * PLL configuration is device-independent (each chip clocks itself off the
- * same shared reference), so this is loaded on every devs[] entry.
+ * same shared reference), so this is loaded on every devs[] entry, except
+ * the TAS2560 of a TAS2559 node: the block is written for the TAS2559.
  */
 static int tas2557_load_pll(struct tas2557_priv *tas2557, unsigned int pll_idx)
 {
@@ -1237,7 +1521,7 @@ static int tas2557_load_pll(struct tas2557_priv *tas2557, unsigned int pll_idx)
 	dev_dbg(tas2557->tas_priv->dev, "loading PLL[%u]: %s\n",
 		pll_idx, tas2557->fw->plls[pll_idx].name);
 
-	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
+	for (chn = 0; chn < tas2557_ndsp(tas2557); chn++) {
 		ret = tas2557_load_block(tas2557,
 					 &tas2557->fw->plls[pll_idx].block, chn);
 		if (ret < 0)
@@ -1264,6 +1548,25 @@ static int tas2557_find_config(const struct tas2557_firmware *fw,
 	}
 
 	return -EINVAL;
+}
+
+/*
+ * tas2557_pick_config - the config picked with the "Configuration" control
+ * when it belongs to @prog_idx and has @rate (0 = any rate), else the first
+ * config of the program for that rate.
+ */
+static int tas2557_pick_config(struct tas2557_priv *tas2557,
+			       unsigned int prog_idx, unsigned int rate)
+{
+	const struct tas2557_firmware *fw = tas2557->fw;
+	int sel = tas2557->config_sel;
+
+	if (sel >= 0 && sel < fw->num_configs &&
+	    fw->configs[sel].program == prog_idx &&
+	    (rate == 0 || rate == fw->configs[sel].sample_rate))
+		return sel;
+
+	return tas2557_find_config(fw, prog_idx, rate);
 }
 
 /*
@@ -1304,7 +1607,8 @@ static int tas2557_set_program(struct tas2557_priv *tas2557,
 	}
 
 	if (config_idx < 0) {
-		config_idx = tas2557_find_config(fw, prog_idx, tas2557->sample_rate);
+		config_idx = tas2557_pick_config(tas2557, prog_idx,
+						 tas2557->sample_rate);
 		if (config_idx < 0) {
 			dev_err(tas2557->tas_priv->dev,
 				"no config for program %u at %u Hz\n",
@@ -1339,12 +1643,12 @@ static int tas2557_set_program(struct tas2557_priv *tas2557,
 	}
 	usleep_range(1000, 2000);
 
-	ret = tas2557_load_data_all(tas2557, tas2557_default_data);
+	ret = tas2557_load_defaults(tas2557);
 	if (ret < 0)
 		return ret;
 
 	/* Restore IRQ configuration lost by the reset */
-	ret = tas2557_load_data_all(tas2557, tas2557_irq_config);
+	ret = tas2557_load_irq_config(tas2557);
 	if (ret < 0)
 		dev_warn(tas2557->tas_priv->dev, "IRQ config reload failed: %d\n", ret);
 
@@ -1479,10 +1783,11 @@ static void tas2557_fw_ready(const struct firmware *fw_entry, void *context)
 	 * The firmware's device field is the number of chips it was built
 	 * for; a mismatch with the DT group size means the wrong file.
 	 */
-	if ((fw->device == TASDEVICE_DSP_TAS_2557_MONO &&
-	     tas2557->tas_priv->ndev != 1) ||
-	    (fw->device == TASDEVICE_DSP_TAS_2557_DUAL_MONO &&
-	     tas2557->tas_priv->ndev != 2)) {
+	if (!tas2557->is_tas2559 &&
+	    ((fw->device == TASDEVICE_DSP_TAS_2557_MONO &&
+	      tas2557->tas_priv->ndev != 1) ||
+	     (fw->device == TASDEVICE_DSP_TAS_2557_DUAL_MONO &&
+	      tas2557->tas_priv->ndev != 2))) {
 		dev_err(tas2557->tas_priv->dev,
 			"firmware '%s' is for %s but %u chip(s) are configured\n",
 			tas2557->fw_name,
@@ -1508,6 +1813,7 @@ static void tas2557_fw_ready(const struct firmware *fw_entry, void *context)
 	else
 		dev_info(tas2557->tas_priv->dev,
 			 "%s ready: fw '%s' ver=0x%x drv=0x%x (%u prog, %u cfg)\n",
+			 tas2557->is_tas2559 ? "TAS2559" :
 			 tas2557_pg_name(tas2557->devs[0].pg_id), tas2557->fw_name,
 			 fw->fw_version, fw->driver_version,
 			 fw->num_programs, fw->num_configs);
@@ -1555,6 +1861,7 @@ static void tas2557_hw_reset(struct tas2557_priv *tas2557)
 	bool have_reset = false;
 
 	tas2557->prog_valid = false;
+	tas2557->tas2560_on = false;
 
 	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
 		if (tas2557->reset[chn]) {
@@ -1719,8 +2026,15 @@ static irqreturn_t tas2557_irq_handler(int irq, void *data)
  */
 static int tas2557_clk_err_detect(struct tas2557_priv *tas2557, bool enable)
 {
-	return tas2557_write_all(tas2557, TAS2557_CLK_ERR_CTRL,
-				 enable ? 0x2b : 0x00);
+	int ret;
+
+	ret = tas2557_write_all(tas2557, TAS2557_CLK_ERR_CTRL,
+				enable ? 0x2b : 0x00);
+	if (ret < 0 || !tas2557->tas2560_on)
+		return ret;
+
+	return tas2557_dev_write(tas2557, TAS2560_CHN, TAS2560_CLK_ERR_CTRL,
+				 enable ? 0x0b : 0x00);
 }
 
 /*
@@ -1739,6 +2053,8 @@ static int tas2557_apply_mute_state(struct tas2557_priv *tas2557)
 
 	if (!tas2557->dac_muted) {
 		ret = tas2557_load_data_all(tas2557, tas2557_unmute_data);
+		if (ret >= 0)
+			ret = tas2560_set_mute(tas2557, false);
 		if (ret >= 0)
 			ret = tas2557_clk_err_detect(tas2557, true);
 	} else {
@@ -1817,7 +2133,7 @@ static void tas2557_check_pll_lock(struct tas2557_priv *tas2557)
 	 * flowing.  Poll POWER_UP_FLAG rather than sampling it once, so we
 	 * don't emit a spurious "not locked" warning during clock ramp-up.
 	 */
-	for (chn = 0; chn < tas2557->tas_priv->ndev; chn++) {
+	for (chn = 0; chn < tas2557_ndsp(tas2557); chn++) {
 		unsigned int flag = 0, f1 = 0, f2 = 0;
 		int i;
 
@@ -1880,6 +2196,15 @@ static int tas2557_apply_runtime_state(struct tas2557_priv *tas2557)
 	if (ret < 0)
 		return ret;
 
+	if (tas2557->is_tas2559) {
+		ret = tas2557_dev_update_bits(tas2557, TAS2560_CHN,
+					      TAS2560_SPK_CTRL_REG,
+					      TAS2560_DAC_GAIN_MASK,
+					      tas2557->tas2560_gain);
+		if (ret < 0)
+			return ret;
+	}
+
 	/* Word length is always valid (seeded at probe); format only if set */
 	ret = tas2557_asi_fmt_update_all(tas2557, TAS2557_WORDLENGTH_MASK,
 					 tas2557->wordlength);
@@ -1921,7 +2246,7 @@ static int tas2557_power_up_locked(struct tas2557_priv *tas2557,
 
 	lockdep_assert_held(&tas2557->tas_priv->codec_lock);
 
-	cfg_idx = tas2557_find_config(tas2557->fw, prog_idx, tas2557->sample_rate);
+	cfg_idx = tas2557_pick_config(tas2557, prog_idx, tas2557->sample_rate);
 	if (cfg_idx < 0) {
 		dev_err(tas2557->tas_priv->dev, "no config for program %u at %u Hz\n",
 			prog_idx, tas2557->sample_rate);
@@ -1932,7 +2257,8 @@ static int tas2557_power_up_locked(struct tas2557_priv *tas2557,
 	    tas2557->devs[0].current_program != prog_idx ||
 	    tas2557->devs[0].current_config != cfg_idx) {
 		if (tas2557->powered) {
-			ret = tas2557_shutdown_sequence(tas2557);
+			ret = tas2557->parked ? 0 :
+			      tas2557_shutdown_sequence(tas2557);
 			if (ret < 0)
 				return ret;
 			/* Callers set powered again on success */
@@ -1956,6 +2282,7 @@ static int tas2557_power_up_locked(struct tas2557_priv *tas2557,
 			ret);
 		goto err_shutdown;
 	}
+	tas2557->parked = false;
 
 	ret = tas2557_apply_runtime_state(tas2557);
 	if (ret < 0)
@@ -1986,6 +2313,7 @@ static int tas2557_power_up_locked(struct tas2557_priv *tas2557,
 err_shutdown:
 	/* Do not leave the chips powered while powered == false */
 	tas2557_shutdown_sequence(tas2557);
+	tas2557->parked = false;
 	tas2557->powered = false;
 	tas2557->dac_muted = true;
 	return ret;
@@ -2025,9 +2353,12 @@ static int tas2557_enable(struct tas2557_priv *tas2557, bool enable)
 			tas2557->devs[0].current_program, tas2557->devs[0].current_config);
 
 	} else if (!enable && tas2557->powered) {
-		ret = tas2557_shutdown_sequence(tas2557);
+		/* A parked TAS2559 pair was shut down at mute already */
+		if (!tas2557->parked)
+			ret = tas2557_shutdown_sequence(tas2557);
 		if (ret < 0)
 			dev_err(tas2557->tas_priv->dev, "shutdown failed: %d\n", ret);
+		tas2557->parked = false;
 
 		tas2557->powered = false;
 		tas2557->dac_muted = true;
@@ -2156,6 +2487,8 @@ static int tas2557_hw_params(struct snd_pcm_substream *substream,
 		ret = tas2557_update_bits_all(tas2557, TAS2557_SOFT_MUTE_REG,
 					      TAS2557_PDM_SOFT_MUTE,
 					      TAS2557_PDM_SOFT_MUTE);
+		if (ret >= 0)
+			ret = tas2560_set_mute(tas2557, true);
 		if (ret >= 0) {
 			usleep_range(10000, 11000);
 			ret = tas2557_write_all(tas2557, TAS2557_MUTE_REG,
@@ -2203,6 +2536,8 @@ static int tas2557_hw_params(struct snd_pcm_substream *substream,
 		tas2557->powered = true;
 	} else if (remute) {
 		ret = tas2557_write_all(tas2557, TAS2557_MUTE_REG, 0);
+		if (ret >= 0)
+			ret = tas2560_set_mute(tas2557, false);
 		if (ret >= 0)
 			ret = tas2557_update_bits_all(tas2557,
 						      TAS2557_SOFT_MUTE_REG,
@@ -2363,6 +2698,21 @@ static int tas2557_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
 		return 0;
 	}
 
+	if (mute && tas2557->is_tas2559) {
+		/*
+		 * The TAS2559 and the TAS2560 only power down cleanly while
+		 * the ASI clocks run, and the host stops them right after
+		 * this.  Shut down now instead of when DAPM turns ClassD
+		 * off: done later, both amplifiers keep hissing and stay
+		 * silent at the next startup.
+		 */
+		tas2557->dac_muted = true;
+		if (tas2557->parked)
+			return 0;
+		tas2557->parked = true;
+		return tas2557_shutdown_sequence(tas2557);
+	}
+
 	if (mute) {
 		/* Detection off first: the host is about to stop the clocks */
 		ret = tas2557_clk_err_detect(tas2557, false);
@@ -2371,6 +2721,8 @@ static int tas2557_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
 						      TAS2557_SOFT_MUTE_REG,
 						      TAS2557_PDM_SOFT_MUTE,
 						      TAS2557_PDM_SOFT_MUTE);
+		if (ret >= 0)
+			ret = tas2560_set_mute(tas2557, true);
 		if (ret >= 0) {
 			usleep_range(10000, 11000);
 			ret = tas2557_write_all(tas2557, TAS2557_MUTE_REG,
@@ -2378,6 +2730,20 @@ static int tas2557_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
 						TAS2557_MUTE_VSNS);
 		}
 		tas2557->dac_muted = mute;
+	} else if (tas2557->parked) {
+		/*
+		 * Start the parked pair again; the program is only loaded
+		 * again if another config is wanted by now.  ClassD stays on
+		 * for DAPM whatever happens, so on an error the pair is
+		 * parked again, shut down as tas2557_power_up_locked() left
+		 * it, and the next unmute retries.
+		 */
+		tas2557->dac_muted = false;
+		tas2557->powered = false;
+		ret = tas2557_power_up_locked(tas2557,
+					      tas2557->devs[0].current_program);
+		tas2557->powered = true;
+		tas2557->parked = ret < 0;
 	} else {
 		/* Clocks are running now: unmute and arm error detection */
 		tas2557->dac_muted = false;
@@ -2477,6 +2843,153 @@ static const struct snd_kcontrol_new tas2557_controls[] = {
 			   TAS2557_DAC_GAIN_MAX, 0,
 			   tas2557_volume_get, tas2557_volume_put,
 			   tas2557_dac_tlv),
+};
+
+/*
+ * TAS2559 + TAS2560: one gain control per chip and the configuration
+ * switch, with the names and value handling of the TI Android driver that
+ * the UCM profiles are written for.  The chip is the control's shift.
+ */
+static int tas2559_volume_get(struct snd_kcontrol *kc,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct tas2557_priv *tas2557 =
+		snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kc->private_value;
+
+	guard(mutex)(&tas2557->tas_priv->codec_lock);
+
+	ucontrol->value.integer.value[0] = mc->shift == TAS2560_CHN ?
+					   tas2557->tas2560_gain :
+					   tas2557->dac_gain;
+	return 0;
+}
+
+static int tas2559_volume_put(struct snd_kcontrol *kc,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct tas2557_priv *tas2557 =
+		snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+	struct soc_mixer_control *mc =
+		(struct soc_mixer_control *)kc->private_value;
+	/* The TI driver keeps the low four bits; UCM profiles write more */
+	unsigned int gain = ucontrol->value.integer.value[0] &
+			    TAS2557_DAC_GAIN_MAX;
+	unsigned int *cur;
+	int ret = 0;
+
+	guard(mutex)(&tas2557->tas_priv->codec_lock);
+
+	cur = mc->shift == TAS2560_CHN ? &tas2557->tas2560_gain :
+					 &tas2557->dac_gain;
+	if (gain == *cur)
+		return 0;
+
+	if (tas2557->powered) {
+		if (mc->shift == TAS2560_CHN)
+			ret = tas2557_dev_update_bits(tas2557, TAS2560_CHN,
+						      TAS2560_SPK_CTRL_REG,
+						      TAS2560_DAC_GAIN_MASK,
+						      gain);
+		else
+			ret = tas2557_dev_update_bits(tas2557, TAS2559_CHN,
+						      TAS2557_SPK_CTRL_REG,
+						      TAS2557_DAC_GAIN_MASK,
+						      gain << TAS2557_DAC_GAIN_SHIFT);
+		if (ret < 0)
+			return ret;
+	}
+
+	*cur = gain;
+
+	return 1;
+}
+
+static int tas2559_config_get(struct snd_kcontrol *kc,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct tas2557_priv *tas2557 =
+		snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+
+	guard(mutex)(&tas2557->tas_priv->codec_lock);
+
+	ucontrol->value.integer.value[0] = tas2557->config_sel >= 0 ?
+					   tas2557->config_sel :
+					   tas2557->devs[0].current_config;
+	return 0;
+}
+
+/*
+ * Pick a config of the firmware, for example the one that plays on both
+ * chips or the one for the TAS2559 alone.  Without firmware the value is
+ * kept and checked when a config is needed.  While the amplifier plays,
+ * the new config is loaded at once (reset, program, config), with the
+ * mute state it had.
+ */
+static int tas2559_config_put(struct snd_kcontrol *kc,
+			      struct snd_ctl_elem_value *ucontrol)
+{
+	struct tas2557_priv *tas2557 =
+		snd_soc_component_get_drvdata(snd_kcontrol_chip(kc));
+	const struct tas2557_firmware *fw;
+	long cfg = ucontrol->value.integer.value[0];
+	bool muted;
+	int ret;
+
+	if (cfg < 0 || cfg > U8_MAX)
+		return -EINVAL;
+
+	guard(mutex)(&tas2557->tas_priv->codec_lock);
+
+	fw = tas2557->fw;
+	if (fw && (cfg >= fw->num_configs ||
+		   fw->configs[cfg].program != tas2557->devs[0].current_program))
+		return -EINVAL;
+
+	if (cfg == tas2557->config_sel)
+		return 0;
+	tas2557->config_sel = cfg;
+
+	/*
+	 * Nothing to reload now (a parked pair loads it at the next unmute),
+	 * or not a config for the stream's rate
+	 */
+	if (!fw || !tas2557->powered || tas2557->parked ||
+	    fw->configs[cfg].sample_rate != tas2557->sample_rate ||
+	    (tas2557->prog_valid && cfg == tas2557->devs[0].current_config))
+		return 1;
+
+	muted = tas2557->dac_muted;
+	ret = tas2557_power_up_locked(tas2557, tas2557->devs[0].current_program);
+	if (ret < 0) {
+		/* As in tas2557_hw_params(): keep powered for PRE_PMD */
+		tas2557->powered = true;
+		tas2557->dac_muted = true;
+		tas2557->prog_valid = false;
+		return ret;
+	}
+	tas2557->powered = true;
+
+	if (!muted) {
+		tas2557->dac_muted = false;
+		ret = tas2557_apply_mute_state(tas2557);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 1;
+}
+
+static const struct snd_kcontrol_new tas2559_controls[] = {
+	SOC_SINGLE_EXT("TAS2559 DAC Playback Volume", SND_SOC_NOPM,
+		       TAS2559_CHN, TAS2557_DAC_GAIN_MAX, 0,
+		       tas2559_volume_get, tas2559_volume_put),
+	SOC_SINGLE_EXT("TAS2560 DAC Playback Volume", SND_SOC_NOPM,
+		       TAS2560_CHN, TAS2557_DAC_GAIN_MAX, 0,
+		       tas2559_volume_get, tas2559_volume_put),
+	SOC_SINGLE_EXT("Configuration", SND_SOC_NOPM, 0, U8_MAX, 0,
+		       tas2559_config_get, tas2559_config_put),
 };
 
 /* =========================================================================
@@ -2593,7 +3106,13 @@ static int tas2557_codec_probe(struct snd_soc_component *component)
 	 * version of devs[0] is used as the representative silicon
 	 * revision, matching how current_program/current_config/pg_id are
 	 * otherwise read back from devs[0] elsewhere in this driver.
+	 * A TAS2559 pair has one image for every revision.
 	 */
+	if (tas2557->is_tas2559) {
+		default_fw = TAS2559_FW_NAME;
+		goto have_default_fw;
+	}
+
 	switch (tas2557->devs[0].pg_id) {
 	case TAS2557_PG_VERSION_1P0:
 		dev_dbg(tas2557->tas_priv->dev, "silicon: PG1.0 (0x%02x)\n",
@@ -2623,16 +3142,17 @@ static int tas2557_codec_probe(struct snd_soc_component *component)
 	 * PG-based default; dual-amp stereo boards load a different DSP
 	 * blob (e.g. tas2557s_uCDSP.bin).
 	 */
+have_default_fw:
 	if (!tas2557->fw_name[0])
 		strscpy(tas2557->fw_name, default_fw, sizeof(tas2557->fw_name));
 
-	ret = tas2557_load_data_all(tas2557, tas2557_default_data);
+	ret = tas2557_load_defaults(tas2557);
 	if (ret < 0) {
 		dev_err(tas2557->tas_priv->dev, "default data load failed: %d\n", ret);
 		return ret;
 	}
 
-	ret = tas2557_load_data_all(tas2557, tas2557_irq_config);
+	ret = tas2557_load_irq_config(tas2557);
 	if (ret < 0)
 		dev_warn(tas2557->tas_priv->dev, "IRQ config failed: %d\n", ret);
 
@@ -2682,11 +3202,11 @@ static int tas2557_resume(struct snd_soc_component *component)
 	/* Also invalidates the loaded program, even without a reset GPIO */
 	tas2557_hw_reset(tas2557);
 
-	ret = tas2557_load_data_all(tas2557, tas2557_default_data);
+	ret = tas2557_load_defaults(tas2557);
 	if (ret < 0)
 		dev_err(tas2557->tas_priv->dev, "defaults reload on resume failed: %d\n",
 			ret);
-	else if (tas2557_load_data_all(tas2557, tas2557_irq_config) < 0)
+	else if (tas2557_load_irq_config(tas2557) < 0)
 		dev_warn(tas2557->tas_priv->dev, "IRQ config reload on resume failed\n");
 
 	/*
@@ -2703,6 +3223,22 @@ static const struct snd_soc_component_driver soc_component_tas2557 = {
 	.resume          = tas2557_resume,
 	.controls        = tas2557_controls,
 	.num_controls    = ARRAY_SIZE(tas2557_controls),
+	.dapm_widgets    = tas2557_dapm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(tas2557_dapm_widgets),
+	.dapm_routes     = tas2557_dapm_routes,
+	.num_dapm_routes = ARRAY_SIZE(tas2557_dapm_routes),
+	.idle_bias_on    = 1,
+	.use_pmdown_time = 1,
+	.endianness      = 1,
+};
+
+/* Same component with the controls of the TAS2559 + TAS2560 pair */
+static const struct snd_soc_component_driver soc_component_tas2559 = {
+	.probe           = tas2557_codec_probe,
+	.suspend         = tas2557_suspend,
+	.resume          = tas2557_resume,
+	.controls        = tas2559_controls,
+	.num_controls    = ARRAY_SIZE(tas2559_controls),
 	.dapm_widgets    = tas2557_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(tas2557_dapm_widgets),
 	.dapm_routes     = tas2557_dapm_routes,
@@ -2754,6 +3290,10 @@ static int tas2557_parse_dt(struct tas2557_priv *tas2557, struct i2c_client *cli
 
 	tas_priv->ndev = ndev;
 
+	if (tas2557->is_tas2559 && ndev != 2)
+		return dev_err_probe(dev, -EINVAL,
+				     "ti,tas2559 needs two reg entries: TAS2559, TAS2560\n");
+
 	/*
 	 * Reserve every secondary address on the bus so no other
 	 * driver can claim it; tasdevice_change_chn_book() keeps swapping
@@ -2793,13 +3333,23 @@ static int tas2557_parse_dt(struct tas2557_priv *tas2557, struct i2c_client *cli
 		/* Index 0 falls back to the primary i2c_client IRQ */
 		if (i == 0 && tas2557->irq[i] <= 0)
 			tas2557->irq[i] = client->irq;
+		/* No fault handling for the TAS2559 + TAS2560 pair */
+		if (tas2557->is_tas2559)
+			tas2557->irq[i] = 0;
 	}
 
-	/* Which ASI's pins/dividers/format registers to program */
-	tas2557->asi_port = TAS2557_ASI_PORT_DEFAULT;
+	/*
+	 * Which ASI's pins/dividers/format registers to program.  The
+	 * sequences of the TAS2559 are those of ASI1 only.
+	 */
+	tas2557->asi_port = tas2557->is_tas2559 ? TAS2557_ASI_PORT1 :
+						  TAS2557_ASI_PORT_DEFAULT;
 	ret = of_property_read_u32(np, "ti,asi-port", &tas2557->asi_port);
 	if (ret && ret != -EINVAL)
 		return dev_err_probe(dev, ret, "failed to read ti,asi-port\n");
+	if (tas2557->is_tas2559 && tas2557->asi_port != TAS2557_ASI_PORT1)
+		return dev_err_probe(dev, -EINVAL,
+				     "ti,tas2559 only supports ti,asi-port 1\n");
 	if (tas2557->asi_port != TAS2557_ASI_PORT1 &&
 	    tas2557->asi_port != TAS2557_ASI_PORT2)
 		return dev_err_probe(dev, -EINVAL,
@@ -2857,6 +3407,8 @@ static int tas2557_i2c_probe(struct i2c_client *client)
 
 	init_completion(&tas2557->fw_done);
 	tas2557->fw_requested = false;
+	tas2557->is_tas2559 = (uintptr_t)i2c_get_match_data(client) ==
+			      TAS2557_TYPE_TAS2559;
 
 	ret = tas2557_parse_dt(tas2557, client);
 	if (ret)
@@ -2864,6 +3416,10 @@ static int tas2557_i2c_probe(struct i2c_client *client)
 
 	/* Default gain: +15 dB, as the firmware programs write */
 	tas2557->dac_gain = TAS2557_DAC_GAIN_MAX;
+	tas2557->tas2560_gain = TAS2557_DAC_GAIN_MAX;
+
+	/* No config picked: the first one for the stream's rate */
+	tas2557->config_sel = -1;
 
 	/* The device group comes out of reset muted */
 	tas2557->dac_muted = true;
@@ -2877,7 +3433,7 @@ static int tas2557_i2c_probe(struct i2c_client *client)
 	/* Explicit firmware name; overrides the PG-based mono default */
 	if (!of_property_read_string(dev->of_node, "firmware-name", &fw_name))
 		strscpy(tas2557->fw_name, fw_name, sizeof(tas2557->fw_name));
-	else if (tas_priv->ndev > 1)
+	else if (tas_priv->ndev > 1 && !tas2557->is_tas2559)
 		return dev_err_probe(dev, -EINVAL,
 				     "firmware-name is required for two chips\n");
 
@@ -2932,7 +3488,9 @@ static int tas2557_i2c_probe(struct i2c_client *client)
 		}
 	}
 
-	ret = devm_snd_soc_register_component(dev, &soc_component_tas2557,
+	ret = devm_snd_soc_register_component(dev, tas2557->is_tas2559 ?
+					      &soc_component_tas2559 :
+					      &soc_component_tas2557,
 					      &tas2557_dai, 1);
 	if (ret)
 		return dev_err_probe(dev, ret,
@@ -2944,13 +3502,15 @@ static int tas2557_i2c_probe(struct i2c_client *client)
 }
 
 static const struct i2c_device_id tas2557_i2c_id[] = {
-	{ .name = "tas2557" },
+	{ .name = "tas2557", .driver_data = TAS2557_TYPE_TAS2557 },
+	{ .name = "tas2559", .driver_data = TAS2557_TYPE_TAS2559 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, tas2557_i2c_id);
 
 static const struct of_device_id tas2557_of_match[] = {
-	{ .compatible = "ti,tas2557" },
+	{ .compatible = "ti,tas2557", .data = (void *)TAS2557_TYPE_TAS2557 },
+	{ .compatible = "ti,tas2559", .data = (void *)TAS2557_TYPE_TAS2559 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, tas2557_of_match);
@@ -2970,4 +3530,5 @@ MODULE_AUTHOR("Gianluca Boiano <morf3089@gmail.com>");
 MODULE_DESCRIPTION("ASoC TAS2557 Smart Amplifier Driver");
 MODULE_FIRMWARE(TAS2557_FW_NAME);
 MODULE_FIRMWARE(TAS2557_PG1P0_FW_NAME);
+MODULE_FIRMWARE(TAS2559_FW_NAME);
 MODULE_LICENSE("GPL");
