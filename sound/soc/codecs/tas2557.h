@@ -116,6 +116,46 @@
 /* DSP coefficient swap register (skipped by the firmware CRC checker) */
 #define TAS2557_SA_COEFF_SWAP_REG	TASDEVICE_REG(0, 53, 44)
 
+/*
+ * TAS2559: same register map as the TAS2557 for everything this driver
+ * touches, plus the Hi-Z control of its output pins (B0P1R80).
+ */
+#define TAS2559_GPIO_HIZ_CTRL2_REG	TASDEVICE_REG(0, 1, 80)
+#define TAS2559_INT_PIN_HIZ		(0x3 << 4)
+
+/*
+ * TAS2560: the amplifier without a DSP that a TAS2559 drives as its
+ * second channel.  Book 0 only, same page/book select registers.
+ */
+#define TAS2560_DEV_MODE_REG		TASDEVICE_REG(0, 0, 2)
+#define TAS2560_SPK_CTRL_REG		TASDEVICE_REG(0, 0, 4)
+#define TAS2560_MUTE_REG		TASDEVICE_REG(0, 0, 7)
+#define TAS2560_DAI_FMT_REG		TASDEVICE_REG(0, 0, 20)
+#define TAS2560_ASI_OFFSET1_REG		TASDEVICE_REG(0, 0, 22)
+#define TAS2560_ASI_CFG1_REG		TASDEVICE_REG(0, 0, 24)
+#define TAS2560_CLK_ERR_CTRL		TASDEVICE_REG(0, 0, 33)
+#define TAS2560_CLK_ERR_CTRL2		TASDEVICE_REG(0, 0, 80)
+
+/* B0P0R2 - TAS2560_DEV_MODE_REG */
+#define TAS2560_DEV_MODE_STANDBY	0x01
+#define TAS2560_DEV_MODE_PLAY		0x02
+
+/* B0P0R4 - TAS2560_SPK_CTRL_REG */
+#define TAS2560_DAC_GAIN_MASK		0x0f
+
+/* B0P0R7 - TAS2560_MUTE_REG */
+#define TAS2560_POWERED_UNMUTED		0x40
+#define TAS2560_POWERED_MUTED		0x41
+#define TAS2560_POWER_DOWN_MUTED	0x01
+
+/* B0P0R20 - TAS2560_DAI_FMT_REG, same field codes as the TAS2557 ASI */
+#define TAS2560_WORDLENGTH_MASK		0x03
+#define TAS2560_DATAFORMAT_SHIFT	2
+#define TAS2560_DATAFORMAT_MASK		(0x7 << 2)
+
+/* B0P0R24 - TAS2560_ASI_CFG1_REG */
+#define TAS2560_DOUT_TRISTATE		BIT(1)
+
 /* PG (Process Generation) version identifiers from REV_PGID_REG */
 #define TAS2557_PG_VERSION_1P0		0x80
 #define TAS2557_PG_VERSION_2P0		0x90
@@ -166,6 +206,7 @@
 /* Firmware filenames - PG version determines which file is loaded */
 #define TAS2557_FW_NAME			"tas2557_uCDSP.bin"
 #define TAS2557_PG1P0_FW_NAME		"tas2557_pg1p0_uCDSP.bin"
+#define TAS2559_FW_NAME			"tas2559_uCDSP.bin"
 
 /* Firmware block type codes */
 #define TAS2557_BLOCK_PLL		0x00
@@ -178,6 +219,18 @@
 #define TAS2557_BLOCK_CFG_PRE_DEV_B	0x0b
 #define TAS2557_BLOCK_CFG_POST		0x05
 #define TAS2557_BLOCK_CFG_POST_POWER	0x06
+/* TAS2559 images: TAS2560 coefficients, written once it is powered up */
+#define TAS2559_BLOCK_PST_POWERUP_DEV_B	0x0e
+
+/*
+ * A ti,tas2559 node is always a TAS2559 at reg index 0 (DEV_A) and a
+ * TAS2560 at reg index 1 (DEV_B).  Each configuration of a TAS2559 image
+ * names the devices it plays on.
+ */
+#define TAS2559_CHN			0
+#define TAS2560_CHN			1
+#define TAS2559_CFG_DEV_A		BIT(0)
+#define TAS2559_CFG_DEV_B		BIT(1)
 
 /*
  * ti,asi-port selects which ASI's pin mux/clock dividers/format registers
