@@ -1541,19 +1541,34 @@ err_unlock:
 	return ret;
 }
 
+/*
+ * Power sequences as in the camera module's vendor configuration: the
+ * supplies one after the other, then the clock, and the reset released
+ * only once the clock runs; off in the reverse order. In particular the
+ * clock must stop before the supplies go: a clock on the pin of an
+ * unpowered sensor keeps it half alive, and it then often came up at the
+ * next power-on without ever starting to stream.
+ */
+#define IMX519_POWER_STEP_DELAY_US	1000
+
 static int imx519_power_on(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx519 *imx519 = to_imx519(sd);
+	unsigned int i;
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(imx519_supply_name),
-				    imx519->supplies);
-	if (ret) {
-		dev_err(&client->dev, "%s: failed to enable regulators\n",
-			__func__);
-		return ret;
+	/* vana, vcore, vio */
+	for (i = 0; i < ARRAY_SIZE(imx519_supply_name); i++) {
+		ret = regulator_enable(imx519->supplies[i].consumer);
+		if (ret) {
+			dev_err(&client->dev, "%s: failed to enable %s\n",
+				__func__, imx519_supply_name[i]);
+			goto reg_off;
+		}
+		usleep_range(IMX519_POWER_STEP_DELAY_US,
+			     IMX519_POWER_STEP_DELAY_US + 100);
 	}
 
 	ret = clk_prepare_enable(imx519->xclk);
@@ -1562,6 +1577,8 @@ static int imx519_power_on(struct device *dev)
 			__func__);
 		goto reg_off;
 	}
+	usleep_range(IMX519_POWER_STEP_DELAY_US,
+		     IMX519_POWER_STEP_DELAY_US + 100);
 
 	gpiod_set_value_cansleep(imx519->reset_gpio, 0);
 	usleep_range(IMX519_XCLR_MIN_DELAY_US,
@@ -1570,7 +1587,8 @@ static int imx519_power_on(struct device *dev)
 	return 0;
 
 reg_off:
-	regulator_bulk_disable(ARRAY_SIZE(imx519_supply_name), imx519->supplies);
+	while (i--)
+		regulator_disable(imx519->supplies[i].consumer);
 	return ret;
 }
 
@@ -1579,10 +1597,19 @@ static int imx519_power_off(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx519 *imx519 = to_imx519(sd);
+	unsigned int i = ARRAY_SIZE(imx519_supply_name);
 
 	gpiod_set_value_cansleep(imx519->reset_gpio, 1);
-	regulator_bulk_disable(ARRAY_SIZE(imx519_supply_name), imx519->supplies);
+	usleep_range(IMX519_POWER_STEP_DELAY_US,
+		     IMX519_POWER_STEP_DELAY_US + 100);
+
 	clk_disable_unprepare(imx519->xclk);
+	usleep_range(IMX519_POWER_STEP_DELAY_US,
+		     IMX519_POWER_STEP_DELAY_US + 100);
+
+	/* vio, vcore, vana */
+	while (i--)
+		regulator_disable(imx519->supplies[i].consumer);
 
 	/* Force reprogramming of the common registers when powered up again. */
 	imx519->common_regs_written = false;
