@@ -22,14 +22,18 @@ description: |
   of a stereo-tuned firmware image. The firmware format defines no
   other device types, so a node has at most two devices.
 
-  Datasheet: https://www.ti.com/lit/gpn/tas2557
+  A ti,tas2559 node is a TAS2559 at reg index 0 together with the
+  TAS2560 it drives as its second channel at reg index 1. The TAS2560
+  has no DSP; both are set up from one firmware image made for the
+  pair. Interrupts are not used for it.
 
-allOf:
-  - $ref: dai-common.yaml#
+  Datasheet: https://www.ti.com/lit/gpn/tas2557
 
 properties:
   compatible:
-    const: ti,tas2557
+    enum:
+      - ti,tas2557
+      - ti,tas2559
 
   reg:
     minItems: 1
@@ -97,13 +101,29 @@ required:
   - avdd-supply
   - dvdd-supply
 
-if:
-  properties:
-    reg:
-      minItems: 2
-then:
-  required:
-    - firmware-name
+allOf:
+  - $ref: dai-common.yaml#
+  - if:
+      properties:
+        reg:
+          minItems: 2
+    then:
+      required:
+        - firmware-name
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: ti,tas2559
+    then:
+      properties:
+        reg:
+          minItems: 2
+        reset-gpios:
+          minItems: 2
+        interrupts: false
+        ti,asi-port:
+          const: 1
 
 unevaluatedProperties: false
 
