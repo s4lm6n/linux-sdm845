@@ -646,15 +646,16 @@
 
 	status = "okay";
 
-	tas2559_codec: tas2559@4c {
-		#sound-dai-cells = <1>;
+	/* TAS2559 and the TAS2560 it drives as its second channel */
+	tas2559_codec: audio-codec@4c {
 		compatible = "ti,tas2559";
-		reg = <0x4c>;
+		reg = <0x4c>, <0x4d>;
+		#sound-dai-cells = <0>;
 
-		ti,tas2559-reset-gpio = <&tlmm 12 GPIO_ACTIVE_HIGH>;
-		ti,tas2560-reset-gpio = <&tlmm 76 GPIO_ACTIVE_HIGH>;
-		ti,tas2559-addr = <0x4c>;
-		ti,tas2560-addr = <0x4d>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_LOW>,
+			      <&tlmm 76 GPIO_ACTIVE_LOW>;
+		firmware-name = "tas2559_uCDSP.bin";
+		ti,asi-port = <1>;
 	};
 };
 
@@ -976,7 +977,7 @@
 		};
 
 		codec {
-			sound-dai = <&tas2559_codec 0>;
+			sound-dai = <&tas2559_codec>;
 		};
 	};
 
