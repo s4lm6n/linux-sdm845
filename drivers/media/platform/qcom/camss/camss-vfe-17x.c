@@ -204,8 +204,12 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
-/* Bytes of a line of the captured format, without padding */
-static u32 vfe_wm_packed_bpl(struct vfe_line *line)
+/*
+ * Bytes the write master writes per line in line based mode: the line of the
+ * captured format, rounded up to the bytes per line alignment of the RDIs
+ * (the default stride; the write master stalls on other widths)
+ */
+static u32 vfe_wm_line_width(struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
@@ -213,7 +217,8 @@ static u32 vfe_wm_packed_bpl(struct vfe_line *line)
 
 	for (i = 0; i < line->video_out.nformats; i++)
 		if (line->video_out.formats[i].pixelformat == pix->pixelformat)
-			return pix->width * line->video_out.formats[i].bpp[0] / 8;
+			return roundup(pix->width * line->video_out.formats[i].bpp[0] / 8,
+				       line->video_out.bpl_alignment ?: 1);
 
 	return 0;
 }
@@ -222,7 +227,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	const struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
-	u32 packed, stride;
+	u32 width, stride;
 	bool line_based;
 	u32 val;
 
@@ -246,15 +251,15 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	packed = vfe_wm_packed_bpl(line);
+	width = vfe_wm_line_width(line);
 	stride = pix->plane_fmt[0].bytesperline;
-	line_based = packed && stride > packed;
+	line_based = width && stride > width;
 
 	/*
-	 * Frame based mode writes the frame packed. For a longer stride, as
-	 * a GPU may need to import the buffer, write it line by line.
+	 * Frame based mode writes lines of the default stride. For a longer
+	 * stride, as a GPU may need to import the buffer, write line by line.
 	 */
-	writel_relaxed(line_based ? packed : WM_BUFFER_DEFAULT_WIDTH,
+	writel_relaxed(line_based ? width : WM_BUFFER_DEFAULT_WIDTH,
 		       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
 	writel_relaxed(line_based ? pix->height : 0,
 		       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
