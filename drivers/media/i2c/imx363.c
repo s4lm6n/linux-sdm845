@@ -137,6 +137,11 @@ struct imx363_mode {
 
 	/* Index of Link frequency config to be used */
 	u32 link_freq_index;
+	/*
+	 * Pixel rate of the pixel array, for modes whose registers set their
+	 * own PLL; 0: derived from the link frequency.
+	 */
+	u64 pixel_rate;
 	/* Default register values */
 	struct imx363_reg_list reg_list;
 
@@ -444,6 +449,12 @@ static const struct imx363_mode supported_modes[] = {
 		.vts_min = IMX363_VTS_30FPS,
 		.reg_list = REGS(mode_4032x3024_regs),
 		.link_freq_index = IMX363_LINK_FREQ_2300MBPS,
+		/*
+		 * The mode registers set the video timing PLL: 24 MHz / 4 *
+		 * 210 / (2 * 3) = 210 MHz, 4 pixels per clock. Measured: 3136
+		 * lines of 8832 pixels take 32.97 ms.
+		 */
+		.pixel_rate = 840000000,
 		.crop = {
 			.left = IMX363_PIXEL_ARRAY_LEFT,
 			.top = IMX363_PIXEL_ARRAY_TOP,
@@ -503,6 +514,21 @@ static u32 imx363_get_format_code(const struct imx363 *imx363)
 	i = (imx363->vflip->val ? 2 : 0) | (imx363->hflip->val ? 1 : 0);
 
 	return codes[i];
+}
+
+/*
+ * Pixel rate of the pixel array, which exposure and frame timing follow: the
+ * mode's own when its registers set the PLL, else derived from the link
+ * frequency. (The CSI-2 output rate is lower in the full resolution mode.)
+ */
+static u64 imx363_pixel_rate(const struct imx363_mode *mode,
+			     const struct imx363_link_cfg *link_cfg)
+{
+	if (mode->pixel_rate)
+		return mode->pixel_rate;
+
+	return link_freq_to_pixel_rate(link_freq_menu_items[mode->link_freq_index],
+				       link_cfg);
 }
 
 static const struct imx363_mode *
@@ -702,8 +728,7 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
 
 	link_cfg = &link_freq_configs[mode->link_freq_index]
 		    .link_cfg[imx363->lane_mode_idx];
-	pixel_rate = link_freq_to_pixel_rate(link_freq_menu_items[mode->link_freq_index],
-					     link_cfg);
+	pixel_rate = imx363_pixel_rate(mode, link_cfg);
 	__v4l2_ctrl_modify_range(imx363->pixel_rate, pixel_rate, pixel_rate, 1,
 				 pixel_rate);
 
@@ -1044,8 +1069,7 @@ static int imx363_init_controls(struct imx363 *imx363)
 
 	link_cfg = &link_freq_configs[mode->link_freq_index]
 		    .link_cfg[imx363->lane_mode_idx];
-	pixel_rate = link_freq_to_pixel_rate(link_freq_menu_items[mode->link_freq_index],
-					     link_cfg);
+	pixel_rate = imx363_pixel_rate(mode, link_cfg);
 
 	/* By default, PIXEL_RATE is read only */
 	imx363->pixel_rate = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
