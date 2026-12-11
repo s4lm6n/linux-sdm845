@@ -76,6 +76,12 @@ struct csid_phy_config {
 	u32 en_vc;
 	u8 need_vc_update;
 	enum csid_phy_sel phy_sel;
+	/*
+	 * Virtual channel and data type of each source stream, from the
+	 * sensor's frame descriptor; dt 0: the data type of the pad format
+	 */
+	u8 vc[MSM_CSID_MAX_SRC_STREAMS];
+	u8 dt[MSM_CSID_MAX_SRC_STREAMS];
 };
 
 struct csid_device;

@@ -758,6 +758,42 @@ err_parent_put:
 static u32 csid_get_lane_assign(struct csiphy_lanes_cfg *lane_cfg,
 				int num_lanes);
 
+/*
+ * csid_get_stream_ids - Take the virtual channel and data type of each
+ * source stream from the sensor's frame descriptor
+ * @csid: CSID device
+ *
+ * Source stream n (RDI n) receives entry n of the frame descriptor, e.g. a
+ * sensor that sends phase detection data on a second virtual channel lists
+ * it as its second entry. Without a CSI-2 frame descriptor, or for streams
+ * beyond its entries, every stream takes virtual channel 0 and the data
+ * type of its pad format, as before.
+ */
+static void csid_get_stream_ids(struct csid_device *csid)
+{
+	struct v4l2_mbus_frame_desc fd = { 0 };
+	struct media_pad *sensor_pad;
+	struct v4l2_subdev *sensor;
+	unsigned int i;
+
+	memset(csid->phy.vc, 0, sizeof(csid->phy.vc));
+	memset(csid->phy.dt, 0, sizeof(csid->phy.dt));
+
+	sensor_pad = camss_find_sensor_pad(&csid->subdev.entity);
+	if (!sensor_pad)
+		return;
+
+	sensor = media_entity_to_v4l2_subdev(sensor_pad->entity);
+	if (v4l2_subdev_call(sensor, pad, get_frame_desc, sensor_pad->index, &fd) ||
+	    fd.type != V4L2_MBUS_FRAME_DESC_TYPE_CSI2)
+		return;
+
+	for (i = 0; i < fd.num_entries && i < MSM_CSID_MAX_SRC_STREAMS; i++) {
+		csid->phy.vc[i] = fd.entry[i].bus.csi2.vc;
+		csid->phy.dt[i] = fd.entry[i].bus.csi2.dt;
+	}
+}
+
 static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct csid_device *csid = v4l2_get_subdevdata(sd);
@@ -777,6 +813,9 @@ static int csid_set_stream(struct v4l2_subdev *sd, int enable)
 		if (!csid->testgen.enabled &&
 		    !media_pad_remote_pad_first(&csid->pads[MSM_CSID_PAD_SINK]))
 			return -ENOLINK;
+
+		if (!csid->testgen.enabled && !csid->tpg_linked)
+			csid_get_stream_ids(csid);
 
 		/* The source may have changed since the link was set up */
 		if (!csid->testgen.enabled && !csid->tpg_linked) {
