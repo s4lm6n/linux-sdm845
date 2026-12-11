@@ -11,6 +11,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 
+#include <media/mipi-csi2.h>
 #include <media/v4l2-cci.h>
 #include <media/v4l2-common.h>
 #include <media/v4l2-ctrls.h>
@@ -939,6 +940,52 @@ static const struct v4l2_subdev_video_ops imx363_video_ops = {
 	.s_stream = v4l2_subdev_s_stream_helper,
 };
 
+/*
+ * The full resolution mode sends the phase detection data of the dual pixel
+ * array as a second stream: virtual channel 1, data type 0x30 (user
+ * defined), 756 lines of 4032 10-bit values packed like RAW10, the left and
+ * right half pixels alternating, at a quarter of the picture's line count.
+ * (Measured; the vendor's configuration declares the same stream with data
+ * type RAW10.) Besides, the sensor sends two lines of embedded data (data
+ * type 0x12) before the picture, which are not listed here.
+ */
+#define IMX363_PDAF_DT		MIPI_CSI2_DT_USER_DEFINED(0)
+#define IMX363_PDAF_WIDTH	4032
+#define IMX363_PDAF_HEIGHT	756
+
+static int imx363_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	const struct v4l2_mbus_framefmt *format;
+	struct v4l2_subdev_state *state;
+	const struct imx363_mode *mode;
+	u32 code;
+
+	state = v4l2_subdev_lock_and_get_active_state(sd);
+	format = v4l2_subdev_state_get_format(state, 0);
+	mode = imx363_find_mode(format);
+	code = format->code;
+	v4l2_subdev_unlock_state(state);
+
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = code;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	if (mode == &supported_modes[0]) {
+		fd->num_entries = 2;
+		fd->entry[1].stream = 1;
+		fd->entry[1].pixelcode = code;
+		fd->entry[1].length = IMX363_PDAF_WIDTH * IMX363_PDAF_HEIGHT * 10 / 8;
+		fd->entry[1].bus.csi2.vc = 1;
+		fd->entry[1].bus.csi2.dt = IMX363_PDAF_DT;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx363_pad_ops = {
 	.enum_mbus_code = imx363_enum_mbus_code,
 	.enum_frame_size = imx363_enum_frame_size,
@@ -947,6 +994,7 @@ static const struct v4l2_subdev_pad_ops imx363_pad_ops = {
 	.get_selection = imx363_get_selection,
 	.enable_streams = imx363_enable_streams,
 	.disable_streams = imx363_disable_streams,
+	.get_frame_desc = imx363_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx363_subdev_ops = {
