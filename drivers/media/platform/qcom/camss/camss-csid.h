@@ -82,6 +82,8 @@ struct csid_phy_config {
 	 */
 	u8 vc[MSM_CSID_MAX_SRC_STREAMS];
 	u8 dt[MSM_CSID_MAX_SRC_STREAMS];
+	/* Source streams the hardware was last configured to send */
+	u32 configured_vc;
 };
 
 struct csid_device;

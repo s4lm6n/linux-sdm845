@@ -344,6 +344,21 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 	struct csid_testgen_config *tg = &csid->testgen;
 	u8 i;
 
+	/*
+	 * Halt the streams that still run from an earlier configuration but
+	 * are no longer linked: an RDI left running with no output behind it
+	 * disturbs the others.
+	 */
+	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
+		if ((csid->phy.configured_vc & BIT(i)) &&
+		    (!enable || !(csid->phy.en_vc & BIT(i)))) {
+			__csid_configure_rdi_stream(csid, false, i, 0);
+			__csid_configure_rdi_irq(csid, false, i);
+			__csid_ctrl_rdi(csid, false, i);
+			dev_dbg(csid->camss->dev, "csid%d: RDI%u halted\n", csid->id, i);
+		}
+	csid->phy.configured_vc = enable ? csid->phy.en_vc : 0;
+
 	/* Loop through all enabled ports and configure a stream for each */
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS; i++)
 		if (csid->phy.en_vc & BIT(i)) {
