@@ -243,6 +243,60 @@ static int video_prepare_streaming(struct vb2_queue *q)
 	return ret;
 }
 
+/*
+ * Several capture nodes can take streams of one sensor, e.g. the picture on
+ * RDI0 and phase detection data on RDI1. They share the subdevices up to and
+ * including the CSID, which are started by the first node that starts and
+ * stopped by the last that stops. Starts and stops are serialised.
+ */
+static DEFINE_MUTEX(video_stream_lock);
+
+/* Is @target on the path from the sensor to @video? */
+static bool video_path_has(struct camss_video *video, struct media_entity *target)
+{
+	struct media_entity *entity = &video->vdev.entity;
+	struct media_pad *pad;
+
+	while (1) {
+		pad = &entity->pads[0];
+		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+			return false;
+
+		pad = media_pad_remote_pad_first(pad);
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+			return false;
+
+		entity = pad->entity;
+		if (entity == target)
+			return true;
+	}
+}
+
+/* Does another started capture node take its stream through @entity? */
+static bool video_entity_in_other_stream(struct camss_video *video,
+					 struct media_entity *entity)
+{
+	struct camss *camss = video->camss;
+	unsigned int i, j;
+
+	for (i = 0; i < camss->res->vfe_num; i++) {
+		struct vfe_device *vfe = &camss->vfe[i];
+
+		for (j = 0; j < vfe->res->line_num; j++) {
+			struct camss_video *other = &vfe->line[j].video_out;
+
+			if (other == video ||
+			    !vb2_start_streaming_called(&other->vb2_q))
+				continue;
+
+			if (video_path_has(other, entity))
+				return true;
+		}
+	}
+
+	return false;
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
@@ -251,6 +305,8 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
 	int ret;
+
+	mutex_lock(&video_stream_lock);
 
 	ret = video_device_pipeline_alloc_start(vdev);
 	if (ret < 0) {
@@ -275,10 +331,16 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
+		/* already started for another capture node */
+		if (subdev->s_stream_enabled)
+			continue;
+
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto stop_subdevs;
 	}
+
+	mutex_unlock(&video_stream_lock);
 
 	return 0;
 
@@ -298,6 +360,9 @@ stop_subdevs:
 		if (started_entity == entity)
 			break;
 
+		if (video_entity_in_other_stream(video, started_entity))
+			continue;
+
 		subdev = media_entity_to_v4l2_subdev(started_entity);
 		v4l2_subdev_call(subdev, video, s_stream, 0);
 	}
@@ -305,6 +370,7 @@ error:
 	video_device_pipeline_stop(vdev);
 
 flush_buffers:
+	mutex_unlock(&video_stream_lock);
 	video->ops->flush_buffers(video, VB2_BUF_STATE_QUEUED);
 
 	return ret;
@@ -319,6 +385,8 @@ static void video_stop_streaming(struct vb2_queue *q)
 	struct v4l2_subdev *subdev;
 	int ret;
 
+	mutex_lock(&video_stream_lock);
+
 	entity = &vdev->entity;
 	while (1) {
 		pad = &entity->pads[0];
@@ -332,15 +400,23 @@ static void video_stop_streaming(struct vb2_queue *q)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
+		/* still needed by another capture node */
+		if (!subdev->s_stream_enabled ||
+		    video_entity_in_other_stream(video, entity))
+			continue;
+
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
 
 		if (ret) {
 			dev_err(video->camss->dev, "Video pipeline stop failed: %d\n", ret);
+			mutex_unlock(&video_stream_lock);
 			return;
 		}
 	}
 
 	video_device_pipeline_stop(vdev);
+
+	mutex_unlock(&video_stream_lock);
 
 	video->ops->flush_buffers(video, VB2_BUF_STATE_ERROR);
 }
