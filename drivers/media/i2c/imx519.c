@@ -15,6 +15,7 @@
 #include <media/v4l2-fwnode.h>
 
 #include "ccs/ccs-regs.h"
+#include <media/mipi-csi2.h>
 #include <media/v4l2-mediabus.h>
 
 /* Chip ID */
@@ -119,6 +120,8 @@ struct imx519_mode {
 	struct v4l2_fract timeperframe_min;
 	struct v4l2_fract timeperframe_default;
 	struct imx519_reg_list reg_list;
+	/* The mode sends phase detection data (imx519_pdaf_regs) */
+	bool pdaf;
 };
 
 struct imx519_phy_config {
@@ -482,6 +485,24 @@ static const struct cci_reg_sequence imx519_cphy_regs[] = {
 };
 
 /*
+ * Phase detection output of the full resolution mode, as in the vendor
+ * modes with phase detection: the PD pixels of each 16x16 block, two
+ * columns by four lines (left, right, left, right), 560x832 RAW10 with
+ * data type 0x34 on virtual channel 0.
+ */
+#define IMX519_PDAF_DT		MIPI_CSI2_DT_USER_DEFINED(4)
+#define IMX519_PDAF_WIDTH	560
+#define IMX519_PDAF_HEIGHT	832
+
+static const struct cci_reg_sequence imx519_pdaf_regs[] = {
+	{ CCI_REG8(0x3e20), 0x02 },
+	{ CCI_REG8(0x3e3b), 0x01 },
+	{ CCI_REG16(0x4434), IMX519_PDAF_WIDTH },
+	{ CCI_REG8(0xe186), IMX519_PDAF_DT },
+	{ CCI_REG8(0xe1a6), IMX519_PDAF_DT },
+};
+
+/*
  * Per-mode geometry registers: frame/line length, crop window, output size,
  * HDR, binning, and digital crop.  These are common to both PHY types except
  * for the frame timing (line_length_pck and frame_length_lines) which differ
@@ -693,7 +714,8 @@ static const struct imx519_mode imx519_modes_cphy[] = {
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(mode_4656x3496_cphy_regs),
 			.regs = mode_4656x3496_cphy_regs,
-		}
+		},
+		.pdaf = true,
 	},
 	{
 		/* 4K 21fps */
@@ -1413,6 +1435,16 @@ static int __imx519_start_streaming(struct imx519 *imx519)
 		return ret;
 	}
 
+	if (imx519->mode->pdaf) {
+		ret = cci_multi_reg_write(imx519->regmap, imx519_pdaf_regs,
+					  ARRAY_SIZE(imx519_pdaf_regs), NULL);
+		if (ret) {
+			dev_err(&client->dev, "%s failed to enable phase detection\n",
+				__func__);
+			return ret;
+		}
+	}
+
 	/* Apply customized values from user */
 	ret =  __v4l2_ctrl_handler_setup(imx519->sd.ctrl_handler);
 	if (ret)
@@ -1696,12 +1728,44 @@ static const struct v4l2_subdev_video_ops imx519_video_ops = {
 	.s_stream = imx519_set_stream,
 };
 
+static int imx519_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct imx519 *imx519 = to_imx519(sd);
+	bool pdaf;
+	u32 code;
+
+	mutex_lock(&imx519->mutex);
+	pdaf = imx519->mode->pdaf;
+	code = imx519_get_format_code(imx519);
+	mutex_unlock(&imx519->mutex);
+
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].stream = 0;
+	fd->entry[0].pixelcode = code;
+	fd->entry[0].bus.csi2.vc = 0;
+	fd->entry[0].bus.csi2.dt = MIPI_CSI2_DT_RAW10;
+
+	if (pdaf) {
+		fd->num_entries = 2;
+		fd->entry[1].stream = 1;
+		fd->entry[1].pixelcode = code;
+		fd->entry[1].length = IMX519_PDAF_WIDTH * IMX519_PDAF_HEIGHT * 10 / 8;
+		fd->entry[1].bus.csi2.vc = 0;
+		fd->entry[1].bus.csi2.dt = IMX519_PDAF_DT;
+	}
+
+	return 0;
+}
+
 static const struct v4l2_subdev_pad_ops imx519_pad_ops = {
 	.enum_mbus_code = imx519_enum_mbus_code,
 	.get_fmt = imx519_get_pad_format,
 	.set_fmt = imx519_set_pad_format,
 	.get_selection = imx519_get_selection,
 	.enum_frame_size = imx519_enum_frame_size,
+	.get_frame_desc = imx519_get_frame_desc,
 };
 
 static const struct v4l2_subdev_ops imx519_subdev_ops = {
