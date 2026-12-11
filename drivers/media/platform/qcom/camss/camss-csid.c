@@ -1439,6 +1439,13 @@ void csid_sof_event(struct csid_device *csid, unsigned int id)
 			atomic_inc_return(&csid->sof_seq[id]),
 	};
 
+	/*
+	 * Each enabled source stream sees the start of every frame. Report it
+	 * once, for the first enabled stream: frame start events count frames.
+	 */
+	if (csid->phy.en_vc && id != __ffs(csid->phy.en_vc))
+		return;
+
 	if (atomic_read(&csid->frame_sync_users))
 		v4l2_event_queue(csid->subdev.devnode, &event);
 }
