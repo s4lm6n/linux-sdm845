@@ -139,6 +139,17 @@ struct csid_hw_ops {
 			    unsigned int match_format_idx, u32 match_code);
 
 	/*
+	 * start_source, stop_source - Start or stop one source stream while
+	 * the others go on
+	 * @csid: CSID device
+	 * @port: Source stream (RDI)
+	 *
+	 * Optional
+	 */
+	void (*start_source)(struct csid_device *csid, u8 port);
+	void (*stop_source)(struct csid_device *csid, u8 port);
+
+	/*
 	 * subdev_init - Initialize CSID device according for hardware revision
 	 * @csid: CSID device
 	 */
@@ -232,6 +243,9 @@ int msm_csid_register_entity(struct csid_device *csid,
 void msm_csid_unregister_entity(struct csid_device *csid);
 
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id);
+
+void msm_csid_start_source(struct csid_device *csid, unsigned int pad);
+void msm_csid_stop_source(struct csid_device *csid, unsigned int pad);
 
 extern const char * const csid_testgen_modes[];
 

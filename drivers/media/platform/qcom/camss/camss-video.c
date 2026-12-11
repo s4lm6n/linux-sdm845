@@ -297,6 +297,39 @@ static bool video_entity_in_other_stream(struct camss_video *video,
 	return false;
 }
 
+/*
+ * A CSID that goes on streaming for another capture node would keep sending
+ * this node's stream: its RDI would write the frame in flight into buffers
+ * that are about to be freed. Stop that source of the CSID first.
+ */
+static void video_stop_shared_csid_source(struct camss_video *video)
+{
+	struct camss *camss = video->camss;
+	struct media_entity *entity = &video->vdev.entity;
+	struct media_pad *pad;
+	unsigned int i;
+
+	while (1) {
+		pad = &entity->pads[0];
+		if (!(pad->flags & MEDIA_PAD_FL_SINK))
+			return;
+
+		pad = media_pad_remote_pad_first(pad);
+		if (!pad || !is_media_entity_v4l2_subdev(pad->entity))
+			return;
+
+		entity = pad->entity;
+		for (i = 0; i < camss->res->csid_num; i++) {
+			if (entity != &camss->csid[i].subdev.entity)
+				continue;
+
+			if (video_entity_in_other_stream(video, entity))
+				msm_csid_stop_source(&camss->csid[i], pad->index);
+			return;
+		}
+	}
+}
+
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct camss_video *video = vb2_get_drv_priv(q);
@@ -304,6 +337,7 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 	struct media_entity *entity, *started_entity;
 	struct media_pad *pad;
 	struct v4l2_subdev *subdev;
+	unsigned int i;
 	int ret;
 
 	mutex_lock(&video_stream_lock);
@@ -331,9 +365,17 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
-		/* already started for another capture node */
-		if (subdev->s_stream_enabled)
+		/*
+		 * Already started for another capture node: a CSID then
+		 * starts this node's source, which may have been stopped.
+		 */
+		if (subdev->s_stream_enabled) {
+			for (i = 0; i < video->camss->res->csid_num; i++)
+				if (entity == &video->camss->csid[i].subdev.entity)
+					msm_csid_start_source(&video->camss->csid[i],
+							      pad->index);
 			continue;
+		}
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
@@ -386,6 +428,8 @@ static void video_stop_streaming(struct vb2_queue *q)
 	int ret;
 
 	mutex_lock(&video_stream_lock);
+
+	video_stop_shared_csid_source(video);
 
 	entity = &vdev->entity;
 	while (1) {

@@ -1269,6 +1269,36 @@ int msm_csid_subdev_init(struct camss *camss, struct csid_device *csid,
  * @entity: Pointer to CSID media entity structure
  * @id: Return CSID HW module id here
  */
+/*
+ * msm_csid_start_source - Start the stream of one source pad of a CSID that
+ * already streams for the others
+ * @csid: CSID device
+ * @pad: Source pad
+ */
+void msm_csid_start_source(struct csid_device *csid, unsigned int pad)
+{
+	if (pad < MSM_CSID_PAD_FIRST_SRC || pad >= MSM_CSID_PADS_NUM ||
+	    !csid->res->hw_ops->start_source)
+		return;
+
+	csid->res->hw_ops->start_source(csid, pad - MSM_CSID_PAD_FIRST_SRC);
+}
+
+/*
+ * msm_csid_stop_source - Stop the stream of one source pad while the CSID
+ * goes on streaming for the others
+ * @csid: CSID device
+ * @pad: Source pad
+ */
+void msm_csid_stop_source(struct csid_device *csid, unsigned int pad)
+{
+	if (pad < MSM_CSID_PAD_FIRST_SRC || pad >= MSM_CSID_PADS_NUM ||
+	    !csid->res->hw_ops->stop_source)
+		return;
+
+	csid->res->hw_ops->stop_source(csid, pad - MSM_CSID_PAD_FIRST_SRC);
+}
+
 void msm_csid_get_csid_id(struct media_entity *entity, u8 *id)
 {
 	struct v4l2_subdev *sd = media_entity_to_v4l2_subdev(entity);

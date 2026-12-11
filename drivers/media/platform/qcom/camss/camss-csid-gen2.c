@@ -103,6 +103,7 @@
 #define		RDI_CTRL_HALT_CMD		0
 #define			HALT_CMD_HALT_AT_FRAME_BOUNDARY		0
 #define			HALT_CMD_RESUME_AT_FRAME_BOUNDARY	1
+#define			HALT_CMD_HALT_IMMEDIATELY		2
 #define		RDI_CTRL_HALT_MODE		2
 
 #define CSID_RDI_FRM_DROP_PATTERN(rdi)			((csid_is_lite(csid) ? 0x20C : 0x30C)\
@@ -339,6 +340,40 @@ static void __csid_configure_rdi_irq(struct csid_device *csid, u8 enable, u8 rdi
 	writel_relaxed(val, csid->base + CSID_CSI2_RDIN_IRQ_MASK(rdi));
 }
 
+static void csid_start_source(struct csid_device *csid, u8 port)
+{
+	if (port >= MSM_CSID_MAX_SRC_STREAMS || csid->testgen.enabled ||
+	    !(csid->phy.en_vc & BIT(port)) ||
+	    (csid->phy.configured_vc & BIT(port)))
+		return;
+
+	writel_relaxed(HALT_CMD_HALT_IMMEDIATELY << RDI_CTRL_HALT_CMD,
+		       csid->base + CSID_RDI_CTRL(port));
+	__csid_configure_rdi_stream(csid, true, port, csid->phy.vc[port]);
+	__csid_configure_rdi_irq(csid, true, port);
+	__csid_ctrl_rdi(csid, true, port);
+	csid->phy.configured_vc |= BIT(port);
+	dev_dbg(csid->camss->dev, "csid%d: RDI%u started\n", csid->id, port);
+}
+
+static void csid_stop_source(struct csid_device *csid, u8 port)
+{
+	if (port >= MSM_CSID_MAX_SRC_STREAMS ||
+	    !(csid->phy.configured_vc & BIT(port)))
+		return;
+
+	/*
+	 * Immediately: the capture node behind it is stopping, and its
+	 * buffers are freed before the frame in flight would end.
+	 */
+	writel_relaxed(HALT_CMD_HALT_IMMEDIATELY << RDI_CTRL_HALT_CMD,
+		       csid->base + CSID_RDI_CTRL(port));
+	__csid_configure_rdi_irq(csid, false, port);
+	__csid_configure_rdi_stream(csid, false, port, 0);
+	csid->phy.configured_vc &= ~BIT(port);
+	dev_dbg(csid->camss->dev, "csid%d: RDI%u stopped\n", csid->id, port);
+}
+
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
 {
 	struct csid_testgen_config *tg = &csid->testgen;
@@ -465,5 +500,7 @@ const struct csid_hw_ops csid_ops_gen2 = {
 	.isr = csid_isr,
 	.reset = csid_reset,
 	.src_pad_code = csid_src_pad_code,
+	.start_source = csid_start_source,
+	.stop_source = csid_stop_source,
 	.subdev_init = csid_subdev_init,
 };
