@@ -559,9 +559,14 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 	u32 sizeimage[3] = { 0 };
 	u32 width, height;
 	u32 bpl, lines;
+	u32 requested_bpl;
 	int i, j;
 
 	pix_mp = &f->fmt.pix_mp;
+
+	/* Keep a longer stride for single plane formats, up to twice the line */
+	requested_bpl = video->stride && pix_mp->num_planes <= 1 ?
+			pix_mp->plane_fmt[0].bytesperline : 0;
 
 	if (video->line_based)
 		for (i = 0; i < pix_mp->num_planes && i < 3; i++) {
@@ -597,6 +602,8 @@ static int __video_try_fmt(struct camss_video *video, struct v4l2_format *f)
 		bpl = pix_mp->width / fi->hsub[i].numerator *
 			fi->hsub[i].denominator * fi->bpp[i] / 8;
 		bpl = roundup(bpl, alignment);
+		if (fi->planes == 1 && requested_bpl > bpl && requested_bpl <= 2 * bpl)
+			bpl = roundup(requested_bpl, alignment);
 		pix_mp->plane_fmt[i].bytesperline = bpl;
 		pix_mp->plane_fmt[i].sizeimage = pix_mp->height /
 			fi->vsub[i].numerator * fi->vsub[i].denominator * bpl;

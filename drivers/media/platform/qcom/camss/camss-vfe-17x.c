@@ -204,8 +204,26 @@ static void vfe_global_reset(struct vfe_device *vfe)
 	writel_relaxed(reset_bits, vfe->base + VFE_GLOBAL_RESET_CMD);
 }
 
+/* Bytes of a line of the captured format, without padding */
+static u32 vfe_wm_packed_bpl(struct vfe_line *line)
+{
+	const struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	unsigned int i;
+
+	for (i = 0; i < line->video_out.nformats; i++)
+		if (line->video_out.formats[i].pixelformat == pix->pixelformat)
+			return pix->width * line->video_out.formats[i].bpp[0] / 8;
+
+	return 0;
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
+	const struct v4l2_pix_format_mplane *pix =
+		&line->video_out.active_fmt.fmt.pix_mp;
+	u32 packed, stride;
+	bool line_based;
 	u32 val;
 
 	/*Set Debug Registers*/
@@ -228,22 +246,30 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	writel_relaxed(0xf, vfe->base + VFE_BUS_WM_BURST_LIMIT(wm));
 
-	val = WM_BUFFER_DEFAULT_WIDTH;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+	packed = vfe_wm_packed_bpl(line);
+	stride = pix->plane_fmt[0].bytesperline;
+	line_based = packed && stride > packed;
 
-	val = 0;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
+	/*
+	 * Frame based mode writes the frame packed. For a longer stride, as
+	 * a GPU may need to import the buffer, write it line by line.
+	 */
+	writel_relaxed(line_based ? packed : WM_BUFFER_DEFAULT_WIDTH,
+		       vfe->base + VFE_BUS_WM_BUFFER_WIDTH_CFG(wm));
+	writel_relaxed(line_based ? pix->height : 0,
+		       vfe->base + VFE_BUS_WM_BUFFER_HEIGHT_CFG(wm));
 
 	val = 0;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_PACKER_CFG(wm)); // XXX 1 for PLAIN8?
 
 	/* Configure stride for RDIs */
-	val = WM_STRIDE_DEFAULT_STRIDE;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
+	writel_relaxed(line_based ? stride : WM_STRIDE_DEFAULT_STRIDE,
+		       vfe->base + VFE_BUS_WM_STRIDE(wm));
 
 	/* Enable WM */
-	val = 1 << WM_CFG_EN |
-	      MODE_MIPI_RAW << WM_CFG_MODE;
+	val = 1 << WM_CFG_EN;
+	if (!line_based)
+		val |= MODE_MIPI_RAW << WM_CFG_MODE;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
 }
 
@@ -536,6 +562,7 @@ static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 {
 	vfe->isr_ops = vfe_isr_ops_170;
 	vfe->video_ops = vfe_video_ops_170;
+	vfe->rdi_stride = true;
 }
 
 const struct vfe_hw_ops vfe_ops_170 = {

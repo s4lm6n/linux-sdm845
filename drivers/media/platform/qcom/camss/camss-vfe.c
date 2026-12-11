@@ -2150,6 +2150,7 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		} else {
 			video_out->bpl_alignment = vfe_bpl_align_rdi(vfe);
 			video_out->line_based = 0;
+			video_out->stride = vfe->rdi_stride;
 		}
 
 		video_out->nformats = vfe->line[i].nformats;
