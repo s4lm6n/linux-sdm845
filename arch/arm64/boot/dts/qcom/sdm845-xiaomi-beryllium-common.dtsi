@@ -1298,8 +1298,14 @@
 	qcom,acdb-voice-names = "qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Handset_cal.acdb",
 				"qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Speaker_cal.acdb",
 				"qcom/sdm845/Xiaomi/beryllium/acdb/Forte_Headset_cal.acdb";
-	/* earpiece and bottom microphone */
-	qcom,acdb-voice-ids = <4 7>;
+	/*
+	 * No qcom,acdb-voice-ids (earpiece and bottom microphone: <4 7>): the
+	 * ACDB devices use Fluence topologies whose modules the ADSP loads
+	 * from the file system of its audio PD, which nothing serves yet. It
+	 * refuses them, and after some refused vocprocs it refuses every
+	 * voice session until it is restarted. The devices can be selected
+	 * with the "VoiceMMode1 TX/RX ACDB ID" controls.
+	 */
 
 	dai@1 {
 		reg = <VOICEMMODE1>;
