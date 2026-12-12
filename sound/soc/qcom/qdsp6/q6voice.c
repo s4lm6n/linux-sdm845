@@ -20,6 +20,7 @@
 
 #define Q6VOICE_AFE_RATE				48000
 #define Q6VOICE_RX_VOL_STEP_DEFAULT			3
+#define Q6VOICE_SID_MASK					0xf
 
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
@@ -48,6 +49,8 @@ struct q6voice {
 	bool cvd_v2_3;
 	const char **acdb_names;
 	int num_acdb;
+	/* SMMU stream of the DSP, part of every address it is given */
+	u64 sid_bits;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -110,6 +113,15 @@ static void q6voice_cal_release(struct q6voice_path *p)
 	q6voice_cal_free(dev, &rt->cal);
 }
 
+/*
+ * The DSP addresses memory behind the SMMU with the stream ID in the upper
+ * 32 bits, as with the q6asm buffers.
+ */
+static u64 q6voice_cal_addr(struct q6voice_path *p, u32 offset)
+{
+	return (p->runtime->cal.dma + offset) | p->v->sid_bits;
+}
+
 /* Build the calibration of the selected ACDB devices and map it for the DSP */
 static void q6voice_cal_prepare(struct q6voice_path *p)
 {
@@ -134,11 +146,11 @@ static void q6voice_cal_prepare(struct q6voice_path *p)
 	table[0] = 0;	/* no next table */
 	table[1] = 0;
 	table[2] = 0;
-	table[3] = lower_32_bits(cal->dma + Q6VOICE_CAL_DATA_OFFSET);
-	table[4] = upper_32_bits(cal->dma + Q6VOICE_CAL_DATA_OFFSET);
+	table[3] = lower_32_bits(q6voice_cal_addr(p, Q6VOICE_CAL_DATA_OFFSET));
+	table[4] = upper_32_bits(q6voice_cal_addr(p, Q6VOICE_CAL_DATA_OFFSET));
 	table[5] = cal->size - Q6VOICE_CAL_DATA_OFFSET;
 
-	ret = q6mvm_map_memory(mvm, cal->dma, 6 * sizeof(u32),
+	ret = q6mvm_map_memory(mvm, q6voice_cal_addr(p, 0), 6 * sizeof(u32),
 			       &rt->cal_mem_handle);
 	if (ret || !rt->cal_mem_handle) {
 		dev_err(dev, "failed to map voice cal: %d\n", ret);
@@ -160,7 +172,8 @@ static void q6voice_cal_register(struct q6voice_path *p)
 		return;
 
 	if (cal->dev_cfg.size && !(rt->cal_registered & BIT(Q6CVP_CAL_DEV_CFG))) {
-		ret = q6cvp_register_dev_cfg(cvp, h, cal->dma + cal->dev_cfg.offset,
+		ret = q6cvp_register_dev_cfg(cvp, h,
+					     q6voice_cal_addr(p, cal->dev_cfg.offset),
 					     cal->dev_cfg.size);
 		if (ret)
 			dev_err(dev, "failed to register voice device config: %d\n", ret);
@@ -169,7 +182,8 @@ static void q6voice_cal_register(struct q6voice_path *p)
 	}
 
 	if (cal->stat.size && !(rt->cal_registered & BIT(Q6CVP_CAL_STATIC))) {
-		ret = q6cvp_register_cal(cvp, false, h, cal->dma + cal->stat.offset,
+		ret = q6cvp_register_cal(cvp, false, h,
+					 q6voice_cal_addr(p, cal->stat.offset),
 					 cal->stat.size, q6voice_cal_stat_cols,
 					 q6voice_cal_stat_cols_size);
 		if (ret)
@@ -179,7 +193,8 @@ static void q6voice_cal_register(struct q6voice_path *p)
 	}
 
 	if (cal->dyn.size && !(rt->cal_registered & BIT(Q6CVP_CAL_DYNAMIC))) {
-		ret = q6cvp_register_cal(cvp, true, h, cal->dma + cal->dyn.offset,
+		ret = q6cvp_register_cal(cvp, true, h,
+					 q6voice_cal_addr(p, cal->dyn.offset),
 					 cal->dyn.size, q6voice_cal_dyn_cols,
 					 q6voice_cal_dyn_cols_size);
 		if (ret)
@@ -416,6 +431,7 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 {
 	struct q6voice *v;
 	enum q6voice_path_type path;
+	struct of_phandle_args args;
 	u32 tx_acdb = 0, rx_acdb = 0;
 	int ret;
 
@@ -425,6 +441,11 @@ struct q6voice *q6voice_create(struct device *dev, bool cvd_v2_3)
 
 	v->dev = dev;
 	v->cvd_v2_3 = cvd_v2_3;
+
+	if (!of_parse_phandle_with_fixed_args(dev->of_node, "iommus", 1, 0, &args)) {
+		v->sid_bits = (u64)(args.args[0] & Q6VOICE_SID_MASK) << 32;
+		of_node_put(args.np);
+	}
 
 	/* Vendor ACDB files with the voice calibration, e.g. Handset_cal.acdb */
 	ret = of_property_count_strings(dev->of_node, "qcom,acdb-voice-names");
