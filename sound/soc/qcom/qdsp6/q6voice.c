@@ -51,6 +51,8 @@ struct q6voice {
 	int num_acdb;
 	/* SMMU stream of the DSP, part of every address it is given */
 	u64 sid_bits;
+	/* The DSP refused the ACDB topologies: don't ask it again */
+	bool cal_unsupported;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
 };
 
@@ -132,7 +134,8 @@ static void q6voice_cal_prepare(struct q6voice_path *p)
 	u32 *table;
 	int ret;
 
-	if (cal->cpu || !p->v->num_acdb || !p->tx_acdb_id || !p->rx_acdb_id)
+	if (cal->cpu || !p->v->num_acdb || !p->tx_acdb_id || !p->rx_acdb_id ||
+	    p->v->cal_unsupported)
 		return;
 
 	ret = q6voice_cal_build(dev, p->v->acdb_names, p->v->num_acdb,
@@ -255,6 +258,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 			dev_warn(dev, "vocproc with topologies %#x/%#x failed (%ld), using the defaults\n",
 				 tx_topo, rx_topo, PTR_ERR(cvp));
 			q6voice_cal_release(p);
+			p->v->cal_unsupported = true;
 			if (p->v->cvd_v2_3)
 				cvp = session_create_v3(p->type,
 							q6afe_get_port_id(p->tx_port),
