@@ -2391,13 +2391,22 @@ static void tas2557_wait_fw(struct tas2557_priv *tas2557)
  * The firmware configs have fixed sample rates, so once the firmware is
  * loaded restrict the stream to the rates of the current program.  Without
  * firmware the stream opens unconstrained and power-up reports the error.
+ *
+ * On a DPCM backend the runtime is the one of the frontend, whose rate is
+ * not the rate of this link (a voice call frontend runs at 8 kHz, the
+ * backend at the rate of its hw_params fixup).  Leave it alone there;
+ * hw_params() still rejects a rate without a config.
  */
 static int tas2557_startup(struct snd_pcm_substream *substream,
 			   struct snd_soc_dai *dai)
 {
 	struct tas2557_priv *tas2557 = snd_soc_component_get_drvdata(dai->component);
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 
 	tas2557_wait_fw(tas2557);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
 
 	guard(mutex)(&tas2557->tas_priv->codec_lock);
 
