@@ -25,6 +25,8 @@
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
 	unsigned int started;
+	/* The ports the vocproc was created with */
+	int tx_port, rx_port;
 
 	struct q6voice_cal cal;
 	u32 cal_mem_handle;
@@ -274,6 +276,8 @@ static int q6voice_path_start(struct q6voice_path *p)
 		if (IS_ERR(cvp))
 			return PTR_ERR(cvp);
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
+		p->runtime->tx_port = p->tx_port;
+		p->runtime->rx_port = p->rx_port;
 	}
 
 	q6voice_cal_register(p);
@@ -353,6 +357,12 @@ static void q6voice_path_stop(struct q6voice_path *p)
 	int ret;
 
 	dev_dbg(dev, "stop path %d\n", p->type);
+
+	/* Nothing runs after a failed restart */
+	if (!cvp) {
+		q6voice_cal_release(p);
+		return;
+	}
 
 	ret = q6mvm_start(mvm, false);
 	if (ret)
@@ -502,15 +512,49 @@ int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 }
 EXPORT_SYMBOL_GPL(q6voice_get_port);
 
+/*
+ * A vocproc keeps the ports it was created with. To move a running call to
+ * other ports, e.g. from the earpiece to a speaker on another interface, it
+ * is replaced by a new one.
+ */
+static void q6voice_path_restart(struct q6voice_path *p)
+{
+	struct q6voice_path_runtime *rt = p->runtime;
+	int ret;
+
+	dev_dbg(p->v->dev, "restart path %d\n", p->type);
+
+	q6voice_path_stop(p);
+	q6voice_session_release(rt->sessions[Q6VOICE_SERVICE_CVP]);
+	rt->sessions[Q6VOICE_SERVICE_CVP] = NULL;
+
+	ret = q6voice_path_start(p);
+	if (ret)
+		dev_err(p->v->dev, "failed to restart path %d: %d\n",
+			p->type, ret);
+}
+
 void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		      bool capture, int index)
 {
 	struct q6voice_path *p = &v->paths[path];
+	struct q6voice_path_runtime *rt;
 
+	mutex_lock(&p->lock);
 	if (capture)
 		p->tx_port = index;
 	else
 		p->rx_port = index;
+
+	/*
+	 * A route that is switched off leaves the running vocproc alone:
+	 * the route that replaces it follows.
+	 */
+	rt = p->runtime;
+	if (index && rt && rt->started == 3 && p->tx_port && p->rx_port &&
+	    (rt->tx_port != p->tx_port || rt->rx_port != p->rx_port))
+		q6voice_path_restart(p);
+	mutex_unlock(&p->lock);
 }
 EXPORT_SYMBOL_GPL(q6voice_set_port);
 
